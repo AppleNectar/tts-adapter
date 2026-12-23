@@ -1,18 +1,40 @@
 # TTS Adapter (Windows Single Binary)
 
-HTTPでテキストを受信し、別途稼働する `irodori-cpu` の OpenAI互換API（`/v1/audio/speech`）で音声に変換、生成されたWAVを自動再生＆履歴管理する Windows 向けシングルバイナリアプリです。
+HTTPでテキストを受信し、別途稼働する **OpenAI 互換 TTS API サーバー**（`POST /v1/audio/speech` で WAV 音声を返すもの）で音声に変換し、生成された WAV を自動再生＆履歴管理する Windows 向けシングルバイナリアプリです。
+
+バックエンドの初期値には [`irodori-cpu`](https://github.com/nyosegawa/irodori-cpu) を例として設定していますが、OpenAI 互換の `/v1/audio/speech`（WAV 出力対応）を提供する TTS サーバーであれば、管理画面から接続先 URL・モデル・Voice を変更することで広く利用できます。
 
 ## 主な機能
 - **外部受信 HTTP API (`127.0.0.1:8090`)**: サーバー発行の APIキー（`Authorization: Bearer <key>` または `X-API-Key`）が必須。デフォルトはローカル待ち受け（Cloudflare Tunnel 等のリバースプロキシ経由での公開を推奨）
-- **管理コンソール (`127.0.0.1:8091`)**: バイナリ内蔵Web UI（履歴閲覧・検索・PC再再生・ブラウザ試聴・WAVダウンロード・削除・APIキー発行/失効・`irodori-cpu`疎通確認）
+- **管理コンソール (`127.0.0.1:8091`)**: バイナリ内蔵Web UI（履歴閲覧・検索・PC再再生・ブラウザ試聴・WAVダウンロード・削除・APIキー発行/失効・TTSバックエンド疎通確認）
 - **自動再生パイプライン**: 合成キュー → WAV保存 → WASAPI直列再生キュー（音量・ミュート・一時停止・スキップ・全停止・自動再生ON/OFF）
 - **Windowsタスクトレイ常駐**: 単一 `.exe` で起動し、トレイメニューから管理画面オープン・自動再生切替・停止・終了を操作可能
 
-## ビルド方法
+## TTS バックエンドの要件と構築例
+
+### バックエンド要件
+- `POST <base_url>/v1/audio/speech` に以下の JSON を受け取り、**WAV 形式の音声バイナリ**を返すこと（現状、バックエンド側への認証ヘッダ付与は未対応のためローカル／プライベート環境での稼働を想定）：
+  ```json
+  { "model": "...", "input": "...", "voice": "...", "response_format": "wav" }
+  ```
+- 管理画面の疎通確認ボタンは `GET <base_url>/v1/models` へリクエストして応答を確認します。
+
+### バックエンド例：`irodori-cpu` を使う場合の注意点
+- **Windows 非対応のため WSL2 が必要**: `irodori-cpu` は Linux / macOS 向けであり Windows ネイティブ非対応のため、Windows 環境では **WSL2（Ubuntu 等）** 上にセットアップして稼働させます。WSL2 の localhost フォワーディング機能により、Windows 側の `tts-adapter.exe` からそのまま `http://127.0.0.1:8080` で接続できます。
+- **長いテキスト（複数文）は声のモデル固定が必要**: `irodori-cpu` で `voice: "none"` を指定するとリクエストごとにランダムな声質が選ばれるため、複数文に分割される長文を送るとチャンク間で声が変わるのを防ぐ仕様により **`HTTP 400` エラー**になります。長文を読み上げる場合は、参照音声から作成した `.voice.gguf` を `--add-voice` で登録して起動し、管理画面の「設定」タブで **デフォルト Voice** にその名前を指定してください。
+  ```bash
+  # WSL2 (Ubuntu) 側での起動例（固定ボイスを登録）
+  irodori-cpu serve irodori-tts-v5-mf --add-voice myvoice=/path/to/myvoice.voice.gguf
+  ```
+  ※ 参照音声ファイルが手元にない場合は、`irodori-cpu say` で短いサンプル WAV を生成してから `irodori-cpu voice sample.wav myvoice.voice.gguf` で固定ボイスを作成できます。
+
+## 入手・ビルド方法
+
+[Releases](https://github.com/AppleNectar/tts-adapter/releases) からビルド済みの `tts-adapter-windows-amd64.exe` をダウンロードするか、Go 環境でソースからビルドします：
 
 ```powershell
 # タスクトレイ常駐版（コンソールウィンドウ非表示）
-go build -ldflags="-s -w -H windowsgui" -o tts-adapter.exe ./cmd/tts-adapter
+go build -trimpath -ldflags="-s -w -H windowsgui" -o tts-adapter.exe ./cmd/tts-adapter
 
 # デバッグ用（コンソールログ表示あり）
 go build -o tts-adapter.exe ./cmd/tts-adapter
@@ -20,9 +42,9 @@ go build -o tts-adapter.exe ./cmd/tts-adapter
 
 ## 起動方法
 
-1. 別途 `irodori-cpu` を起動しておきます（例）:
+1. 別途 OpenAI 互換 TTS サーバーを起動しておきます（`irodori-cpu` を WSL2 で起動する例）:
    ```powershell
-   irodori-cpu serve irodori-tts-v5-mf
+   wsl -d Ubuntu -- ~/.local/bin/irodori-cpu serve irodori-tts-v5-mf --add-voice myvoice=/path/to/myvoice.voice.gguf
    ```
 2. `tts-adapter.exe` を起動します（初回は `--open` を付けると管理画面が自動で開きます）:
    ```powershell
@@ -34,6 +56,7 @@ go build -o tts-adapter.exe ./cmd/tts-adapter
    - `--data-dir ./data` : SQLite DBと音声ファイルの保存先
    - `--no-tray` : タスクトレイなしで起動（ヘッドレス/CLI確認用）
    - `--open` : 起動時にブラウザで管理画面を開く
+   - `--version` : バージョンを表示して終了
 
 ## 外部 API 仕様
 
@@ -54,8 +77,8 @@ go build -o tts-adapter.exe ./cmd/tts-adapter
 | フィールド | 型 | 必須 | デフォルト | 説明 |
 |---|---|---|---|---|
 | `text` | `string` | 必須 | - | 読み上げるテキスト（空白のみ不可） |
-| `model` | `string` | 任意 | 管理画面の設定値（初期値: `irodori-tts-v5-mf`） | `irodori-cpu` に渡すモデル名 |
-| `voice` | `string` | 任意 | 管理画面の設定値（初期値: `none`） | `irodori-cpu` に渡す Voice 指定 |
+| `model` | `string` | 任意 | 管理画面の設定値（初期値: `irodori-tts-v5-mf`） | TTS バックエンドに渡すモデル名 |
+| `voice` | `string` | 任意 | 管理画面の設定値（初期値: `none`） | TTS バックエンドに渡す Voice 指定 |
 | `auto_play` | `boolean` | 任意 | `true` | 生成後に自動でPC再生するか（管理画面側の自動再生がOFFの場合は再生されません） |
 
 **リクエスト例（最小）:**
@@ -114,7 +137,7 @@ go build -o tts-adapter.exe ./cmd/tts-adapter
 | 値 | 意味 |
 |---|---|
 | `queued` | 合成キューで待機中 |
-| `synthesizing` | `irodori-cpu` で音声合成中 |
+| `synthesizing` | TTS バックエンドで音声合成中 |
 | `ready` | 合成・保存完了（再生待ち、または自動再生OFF） |
 | `playing` | PCスピーカーで再生中 |
 | `played` | 再生完了 |
@@ -150,7 +173,7 @@ curl.exe -X POST http://127.0.0.1:8090/api/v1/speak `
 - Cloudflare アカウントおよび Cloudflare で DNS 管理しているドメインがあること
 - `tts-adapter.exe` をデフォルト設定（受信API `127.0.0.1:8090` / 管理画面 `127.0.0.1:8091`）で起動すること
   - `0.0.0.0` に広げず `127.0.0.1:8090` 待ち受けのままにすることで、公開面を Tunnel 経由のみに集約でき、Windows ファイアウォールの受信許可も不要になります。
-- **公開するのは `127.0.0.1:8090` のみ**（管理画面 `8091` や `irodori-cpu` `8080` は公開しないこと）
+- **公開するのは `127.0.0.1:8090` のみ**（管理画面 `8091` や TTS バックエンド `8080` は公開しないこと）
 - 転送先 URL には `localhost:8090` ではなく必ず **`127.0.0.1:8090`** を指定すること
   - Windows 環境では `localhost` が IPv6（`::1`）に解決され、`502 Bad Gateway` になる場合があります。
 - `cloudflared` の導入（Windows の例）:
@@ -237,7 +260,7 @@ curl.exe -X POST https://tts.example.com/api/v1/speak `
 
 ### 1. 公開範囲の制限（重要）
 - **外部公開してよいのは受信API（`127.0.0.1:8090`）のみ** です。
-- **管理コンソール（`127.0.0.1:8091`）および `irodori-cpu`（`127.0.0.1:8080`）は認証なしのため、絶対に外部公開しないでください。**
+- **管理コンソール（`127.0.0.1:8091`）および TTS バックエンド（例: `127.0.0.1:8080`）は認証なしのため、絶対に外部公開しないでください。**
 - デフォルトは `127.0.0.1` 待ち受けです。LAN内の別端末から直接アクセスしたい場合のみ `--public-addr 0.0.0.0:8090` を明示指定してください（その場合、LAN内は平文HTTP通信になります）。
 
 ### 2. 通信経路とペイロードの扱い
@@ -251,15 +274,15 @@ curl.exe -X POST https://tts.example.com/api/v1/speak `
 
 ### 4. APIキー管理とDoS対策
 - 発行した APIキー（`ttsa_...`）は発行時の1回のみ表示され、DBには SHA-256 ハッシュのみ保存されます。漏洩した疑いがある場合は、管理画面から速やかに **失効（Revoke）** してください。
-- 本アプリ側でもリクエストサイズ上限（1MB）・文字数上限（4,000文字）・キュー上限を設けていますが、外部公開時は Cloudflare WAF 等で **レート制限（Rate Limiting）** やヘッダ検証を併用すると、CPU推論（`irodori-cpu`）への負荷攻撃をより確実に防げます。
+- 本アプリ側でもリクエストサイズ上限（1MB）・文字数上限（4,000文字）・キュー上限を設けていますが、外部公開時は Cloudflare WAF 等で **レート制限（Rate Limiting）** やヘッダ検証を併用すると、TTS バックエンドへの負荷攻撃をより確実に防げます。
 
 ---
 
 ## 免責事項
 
 - 本ソフトウェアは「現状のまま（AS IS）」提供されます。特定の目的への適合性、完全性、安全性、継続的な動作を保証するものではありません。
-- 本ソフトウェアの利用（外部公開時の設定不備、APIキーや送信テキストの漏洩、音声再生・CPU負荷による影響、生成データの消失等を含む）によって生じたいかなる損害についても、作者は一切の責任を負いません。自己の責任においてご利用ください。
-- 別途利用する `irodori-cpu`、音声合成モデル、および参照音声（ボイスデータ）の利用規約・ライセンス・権利関係については、それぞれの提供元の条件に従ってください。
+- 本ソフトウェアの利用（外部公開時の設定不備、APIキーや送信テキストの漏洩、音声再生・CPU/GPU負荷による影響、生成データの消失等を含む）によって生じたいかなる損害についても、作者は一切の責任を負いません。自己の責任においてご利用ください。
+- 別途利用する TTS サーバー（`irodori-cpu` 等）、音声合成モデル、および参照音声（ボイスデータ）の利用規約・ライセンス・権利関係については、それぞれの提供元の条件に従ってください。
 
 ---
 
