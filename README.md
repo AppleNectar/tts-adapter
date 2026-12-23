@@ -10,6 +10,30 @@ HTTPでテキストを受信し、別途稼働する **OpenAI 互換 TTS API サ
 - **自動再生パイプライン**: 合成キュー → WAV保存 → WASAPI直列再生キュー（音量・ミュート・一時停止・スキップ・全停止・自動再生ON/OFF）
 - **Windowsタスクトレイ常駐**: 単一 `.exe` で起動し、トレイメニューから管理画面オープン・自動再生切替・停止・終了を操作可能
 
+## アーキテクチャ
+
+```mermaid
+flowchart LR
+    Client["外部クライアント\n(AIエージェント / curl等)"] -->|"HTTPS + API Key"| Tunnel["Cloudflare Tunnel 等\n(任意 / WAF・レート制限)"]
+    Tunnel -->|"POST /api/v1/speak"| PublicAPI["受信 HTTP API\n127.0.0.1:8090"]
+    Browser["ローカルブラウザ\n(管理コンソール)"] <-->|"REST + SSE\n(CSRF / Host検証)"| AdminAPI["管理 HTTP API & UI\n127.0.0.1:8091"]
+
+    subgraph App["tts-adapter.exe (Windows Single Binary)"]
+        PublicAPI --> Auth["API Key 認証\n(SHA-256)"]
+        Auth --> SynthQ["合成キュー\n(直列ワーカー)"]
+        SynthQ -->|"メタデータ・WAV保存"| Storage["SQLite (data/app.db)\n+ data/audio/*.wav"]
+        SynthQ --> PlayQ["再生キュー\n(直列プレイヤー)"]
+        PlayQ --> AudioOut["Windows WASAPI\nスピーカー出力"]
+        AdminAPI <--> Storage
+        AdminAPI <--> PlayQ
+        AdminAPI <--> Auth
+        Tray["Windows タスクトレイ"] <--> PlayQ
+        Tray -->|"管理画面を開く"| Browser
+    end
+
+    SynthQ -->|"POST /v1/audio/speech"| TTS["OpenAI互換 TTS サーバー\n例: WSL2 上の irodori-cpu\n(127.0.0.1:8080)"]
+```
+
 ## TTS バックエンドの要件と構築例
 
 ### バックエンド要件
