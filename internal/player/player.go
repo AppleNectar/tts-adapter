@@ -95,15 +95,16 @@ func (p *Player) Close() {
 	}
 	p.closed = true
 	p.queue = nil
+	p.paused = false
+	if p.speakerReady {
+		speaker.Clear()
+	}
 	if p.skipCh != nil {
 		select {
 		case <-p.skipCh:
 		default:
 			close(p.skipCh)
 		}
-	}
-	if p.speakerReady {
-		speaker.Clear()
 	}
 	p.cond.Broadcast()
 	p.mu.Unlock()
@@ -155,8 +156,8 @@ func (p *Player) notifyState(st State) {
 
 func (p *Player) Pause() State {
 	p.mu.Lock()
-	p.paused = true
-	if p.speakerReady && p.activeCtrl != nil {
+	if p.playing && p.speakerReady && p.activeCtrl != nil {
+		p.paused = true
 		speaker.Lock()
 		p.activeCtrl.Paused = true
 		speaker.Unlock()
@@ -183,15 +184,16 @@ func (p *Player) Resume() State {
 
 func (p *Player) Skip() State {
 	p.mu.Lock()
+	p.paused = false
+	if p.speakerReady {
+		speaker.Clear()
+	}
 	if p.skipCh != nil {
 		select {
 		case <-p.skipCh:
 		default:
 			close(p.skipCh)
 		}
-	}
-	if p.speakerReady {
-		speaker.Clear()
 	}
 	st := p.stateLocked()
 	p.mu.Unlock()
@@ -203,15 +205,15 @@ func (p *Player) StopAll() State {
 	p.mu.Lock()
 	p.queue = nil
 	p.paused = false
+	if p.speakerReady {
+		speaker.Clear()
+	}
 	if p.skipCh != nil {
 		select {
 		case <-p.skipCh:
 		default:
 			close(p.skipCh)
 		}
-	}
-	if p.speakerReady {
-		speaker.Clear()
 	}
 	st := p.stateLocked()
 	p.mu.Unlock()
@@ -265,13 +267,19 @@ func linearToDB(v float64) float64 {
 func (p *Player) ensureSpeaker() error {
 	p.speakerOnce.Do(func() {
 		bufSize := targetSampleRate.N(time.Second / 20) // 50ms buffer
-		if err := speaker.Init(targetSampleRate, bufSize); err != nil {
+		err := speaker.Init(targetSampleRate, bufSize)
+		p.mu.Lock()
+		if err != nil {
 			p.speakerErr = err
-			return
+		} else {
+			p.speakerReady = true
 		}
-		p.speakerReady = true
+		p.mu.Unlock()
 	})
-	return p.speakerErr
+	p.mu.Lock()
+	err := p.speakerErr
+	p.mu.Unlock()
+	return err
 }
 
 func (p *Player) loop() {
@@ -331,7 +339,12 @@ func (p *Player) playOne(item Item) {
 	skipCh := make(chan struct{})
 
 	p.mu.Lock()
-	ctrl := &beep.Ctrl{Streamer: stream, Paused: p.paused}
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.paused = false
+	ctrl := &beep.Ctrl{Streamer: stream, Paused: false}
 	vol := &effects.Volume{
 		Streamer: ctrl,
 		Base:     2,
@@ -344,16 +357,18 @@ func (p *Player) playOne(item Item) {
 	p.activeVol = vol
 	p.skipCh = skipCh
 	st := p.stateLocked()
+
+	// Register playback while holding p.mu so Skip/StopAll/Close cannot race
+	// ahead of speaker.Play and leave an orphaned active stream after streamer.Close().
+	speaker.Play(beep.Seq(vol, beep.Callback(func() {
+		close(doneCh)
+	})))
 	p.mu.Unlock()
 
 	if p.hooks.OnStart != nil {
 		p.hooks.OnStart(item.JobID)
 	}
 	p.notifyState(st)
-
-	speaker.Play(beep.Seq(vol, beep.Callback(func() {
-		close(doneCh)
-	})))
 
 	completed := false
 	select {
@@ -364,7 +379,12 @@ func (p *Player) playOne(item Item) {
 	}
 
 	p.mu.Lock()
+	// Ensure speaker has fully detached this stream before deferred Close() runs.
+	if !completed && p.speakerReady {
+		speaker.Clear()
+	}
 	p.playing = false
+	p.paused = false
 	p.current = nil
 	p.activeCtrl = nil
 	p.activeVol = nil

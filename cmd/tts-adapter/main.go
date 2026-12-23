@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"log"
 	"os"
 	"os/signal"
@@ -65,9 +66,39 @@ func main() {
 		return
 	}
 
+	autoPlayCh := make(chan bool, 8)
+	eventCh, unsubEvents := broker.Subscribe()
+	go func() {
+		defer unsubEvents()
+		defer close(autoPlayCh)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case raw, ok := <-eventCh:
+				if !ok {
+					return
+				}
+				var ev struct {
+					Type    string `json:"type"`
+					Payload struct {
+						AutoPlay bool `json:"auto_play"`
+					} `json:"payload"`
+				}
+				if json.Unmarshal(raw, &ev) == nil && ev.Type == "settings_updated" {
+					select {
+					case autoPlayCh <- ev.Payload.AutoPlay:
+					default:
+					}
+				}
+			}
+		}
+	}()
+
 	tray.Run(tray.Actions{
-		AdminURL:   srvs.AdminURL(),
-		PublicAddr: srvs.PublicAddr(),
+		AdminURL:        srvs.AdminURL(),
+		PublicAddr:      srvs.PublicAddr(),
+		AutoPlayUpdates: autoPlayCh,
 		IsAutoPlay: func() bool {
 			s, err := st.GetSettings()
 			if err != nil {

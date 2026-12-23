@@ -47,7 +47,7 @@ go build -o tts-adapter.exe ./cmd/tts-adapter
 
 ### `POST /api/v1/speak`
 テキストを受信して音声合成キューに投入します（非同期処理のため即座に `202 Accepted` を返します）。  
-リクエストボディの上限は **1MB** です。
+リクエストボディの上限は **1MB**、`text` の文字数上限は **4,000文字** です。
 
 #### リクエスト JSON
 
@@ -82,8 +82,6 @@ go build -o tts-adapter.exe ./cmd/tts-adapter
   "status": "queued",
   "job": {
     "id": "20261223T123045.123456-a1b2c3d4",
-    "api_key_id": "20261223T120000.000000-11223344",
-    "source_label": "OBS通知",
     "text": "こんにちは、読み上げテストです。",
     "model": "irodori-tts-v5-mf",
     "voice": "none",
@@ -96,8 +94,9 @@ go build -o tts-adapter.exe ./cmd/tts-adapter
 ```
 
 #### エラーレスポンス
-- `400 Bad Request`: JSON不正、または `text` が空
+- `400 Bad Request`: JSON不正、`text` が空、または 4,000 文字超過
 - `401 Unauthorized`: APIキー未指定、不正、または失効済み
+- `503 Service Unavailable`: 合成キュー満杯（しばらく待って再試行）
 - `500 Internal Server Error`: サーバー内部エラー
 
 ```json
@@ -109,7 +108,7 @@ go build -o tts-adapter.exe ./cmd/tts-adapter
 ---
 
 ### `GET /api/v1/jobs/{id}`
-指定した `job_id` の生成・再生ステータスを取得します。
+指定した `job_id` の生成・再生ステータスを取得します（**自身のAPIキーで作成したジョブのみ参照可能**）。
 
 #### `status` の値
 | 値 | 意味 |
@@ -119,24 +118,16 @@ go build -o tts-adapter.exe ./cmd/tts-adapter
 | `ready` | 合成・保存完了（再生待ち、または自動再生OFF） |
 | `playing` | PCスピーカーで再生中 |
 | `played` | 再生完了 |
-| `failed` | 合成失敗（`error_message` に詳細） |
+| `failed` | 合成失敗（詳細は管理画面で確認） |
 
 ---
 
 ### `GET /api/v1/health`
-本サーバーと `irodori-cpu` の疎通状態を返します（認証不要）。
+本サーバーの死活確認エンドポイントです（認証不要・内部構成情報は返しません）。
 
 ```json
 {
-  "status": "ok",
-  "irodori": {
-    "base_url": "http://127.0.0.1:8080",
-    "reachable": true,
-    "status_code": 200,
-    "latency_ms": 2,
-    "models": ["irodori-tts-v5-mf"],
-    "detail": "OK"
-  }
+  "status": "ok"
 }
 ```
 

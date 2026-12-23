@@ -4,12 +4,37 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
+
+const maxAudioResponseBytes = 64 * 1024 * 1024 // 64MB
+
+var ErrInvalidBaseURL = errors.New("invalid base URL: only http and https URLs with a host are allowed")
+
+// ValidateBaseURL checks that raw is a valid http(s) URL with a non-empty host.
+func ValidateBaseURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ErrInvalidBaseURL
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidBaseURL, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return ErrInvalidBaseURL
+	}
+	if u.Host == "" {
+		return ErrInvalidBaseURL
+	}
+	return nil
+}
 
 type Client struct {
 	synthHTTP  *http.Client
@@ -61,6 +86,9 @@ func modelsEndpoint(baseURL string) string {
 
 // Synthesize calls irodori-cpu's OpenAI-compatible /v1/audio/speech endpoint and returns raw WAV bytes.
 func (c *Client) Synthesize(ctx context.Context, baseURL string, req SpeechRequest) ([]byte, error) {
+	if err := ValidateBaseURL(baseURL); err != nil {
+		return nil, err
+	}
 	if req.ResponseFormat == "" {
 		req.ResponseFormat = "wav"
 	}
@@ -87,9 +115,13 @@ func (c *Client) Synthesize(ctx context.Context, baseURL string, req SpeechReque
 		return nil, fmt.Errorf("irodori-cpu returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
 	}
 
-	audio, err := io.ReadAll(resp.Body)
+	limited := io.LimitReader(resp.Body, maxAudioResponseBytes+1)
+	audio, err := io.ReadAll(limited)
 	if err != nil {
 		return nil, fmt.Errorf("read audio response: %w", err)
+	}
+	if len(audio) > maxAudioResponseBytes {
+		return nil, fmt.Errorf("irodori-cpu audio response exceeds %d bytes limit", maxAudioResponseBytes)
 	}
 	if len(audio) == 0 {
 		return nil, fmt.Errorf("irodori-cpu returned empty audio body")
@@ -100,10 +132,15 @@ func (c *Client) Synthesize(ctx context.Context, baseURL string, req SpeechReque
 // CheckHealth probes irodori-cpu for connectivity and optionally extracts available models.
 func (c *Client) CheckHealth(ctx context.Context, baseURL string) HealthResult {
 	start := time.Now()
-	endpoint := modelsEndpoint(baseURL)
 	res := HealthResult{
 		BaseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 	}
+	if err := ValidateBaseURL(baseURL); err != nil {
+		res.Detail = err.Error()
+		res.LatencyMs = time.Since(start).Milliseconds()
+		return res
+	}
+	endpoint := modelsEndpoint(baseURL)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {

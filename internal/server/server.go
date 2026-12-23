@@ -41,11 +41,16 @@ func New(publicAddr, adminAddr string, st *store.Store, ic *irodori.Client, pm *
 		Addr:              publicAddr,
 		Handler:           s.publicHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	s.adminSrv = &http.Server{
 		Addr:              adminAddr,
 		Handler:           s.adminHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	return s
 }

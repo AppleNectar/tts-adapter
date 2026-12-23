@@ -8,13 +8,14 @@ import (
 )
 
 type Actions struct {
-	AdminURL       string
-	PublicAddr     string
-	IsAutoPlay     func() bool
-	ToggleAutoPlay func() bool
-	SkipPlayback   func()
-	StopPlayback   func()
-	OnQuit         func()
+	AdminURL        string
+	PublicAddr      string
+	IsAutoPlay      func() bool
+	ToggleAutoPlay  func() bool
+	AutoPlayUpdates <-chan bool
+	SkipPlayback    func()
+	StopPlayback    func()
+	OnQuit          func()
 }
 
 // Run blocks on the OS main thread and displays the system tray icon until Quit is selected.
@@ -47,6 +48,12 @@ func Run(act Actions) {
 				case <-mAuto.ClickedCh:
 					next := act.ToggleAutoPlay()
 					mAuto.SetTitle(autoTitle(next))
+				case on, ok := <-act.AutoPlayUpdates:
+					if !ok {
+						act.AutoPlayUpdates = nil
+						continue
+					}
+					mAuto.SetTitle(autoTitle(on))
 				case <-mSkip.ClickedCh:
 					act.SkipPlayback()
 				case <-mStop.ClickedCh:

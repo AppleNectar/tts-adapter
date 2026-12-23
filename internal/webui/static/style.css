@@ -253,6 +253,12 @@ input:focus, select:focus {
   gap: 8px;
 }
 
+.job-main {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .job-card.is-playing {
   border-color: var(--primary);
   box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);

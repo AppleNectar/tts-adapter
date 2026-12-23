@@ -18,8 +18,12 @@
 
   async function api(path, opts = {}) {
     const res = await fetch(path, {
-      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
       ...opts,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "tts-adapter",
+        ...(opts.headers || {}),
+      },
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -190,7 +194,16 @@
   });
 
   // --- History ---
+  let historySeq = 0;
+  let historyDebounceTimer = null;
+
+  function scheduleLoadHistory() {
+    clearTimeout(historyDebounceTimer);
+    historyDebounceTimer = setTimeout(loadHistory, 150);
+  }
+
   async function loadHistory() {
+    const seq = ++historySeq;
     const q = $("history-search").value.trim();
     const status = $("history-status").value;
     const params = new URLSearchParams({ limit: "100" });
@@ -198,11 +211,38 @@
     if (status && status !== "all") params.set("status", status);
 
     const data = await api(`/admin/api/history?${params.toString()}`);
+    if (seq !== historySeq) return; // Ignore stale response
     state.jobs = data.items || [];
     $("history-count").textContent = `${data.total ?? state.jobs.length} 件`;
     renderHistory();
   }
 
+  function buildJobMainHtml(j) {
+    const hasAudio = Boolean(j.audio_path);
+    const dur = fmtDuration(j.duration_ms);
+    return `
+      <div class="job-header">
+        <div class="job-meta">
+          ${statusBadge(j.status)}
+          <span>${escapeHtml(fmtTime(j.created_at))}</span>
+          ${j.source_label ? `<span class="badge badge-muted">${escapeHtml(j.source_label)}</span>` : ""}
+          <span>model: ${escapeHtml(j.model)}</span>
+          <span>voice: ${escapeHtml(j.voice)}</span>
+          ${dur ? `<span>長さ: ${escapeHtml(dur)}</span>` : ""}
+        </div>
+        <div class="job-actions">
+          ${hasAudio ? `<button class="btn btn-primary btn-sm" data-act="play" data-id="${escapeHtml(j.id)}">PCで再生</button>` : ""}
+          ${hasAudio ? `<a class="btn btn-secondary btn-sm" href="/admin/api/history/${encodeURIComponent(j.id)}/audio?download=1" style="text-decoration:none">WAV保存</a>` : ""}
+          ${j.status === "failed" ? `<button class="btn btn-secondary btn-sm" data-act="retry" data-id="${escapeHtml(j.id)}">リトライ</button>` : ""}
+          <button class="btn btn-danger-outline btn-sm" data-act="delete" data-id="${escapeHtml(j.id)}">削除</button>
+        </div>
+      </div>
+      <div class="job-text">${escapeHtml(j.text)}</div>
+      ${j.error_message ? `<div class="job-error">エラー: ${escapeHtml(j.error_message)}</div>` : ""}
+    `;
+  }
+
+  // Reconcile job cards in-place so active <audio> playback in the browser is not interrupted by SSE updates.
   function renderHistory() {
     const root = $("history-list");
     if (!state.jobs.length) {
@@ -210,38 +250,58 @@
       return;
     }
 
-    root.innerHTML = state.jobs.map((j) => {
-      const isPlaying = j.status === "playing";
+    const existingMap = new Map();
+    root.querySelectorAll("article.job-card[data-id]").forEach((el) => {
+      existingMap.set(el.dataset.id, el);
+    });
+    // Remove empty placeholder if present
+    if (existingMap.size === 0) {
+      root.innerHTML = "";
+    }
+
+    const wantedIds = new Set(state.jobs.map((j) => j.id));
+    for (const [id, el] of existingMap.entries()) {
+      if (!wantedIds.has(id)) {
+        el.remove();
+        existingMap.delete(id);
+      }
+    }
+
+    state.jobs.forEach((j, idx) => {
+      let card = existingMap.get(j.id);
+      if (!card) {
+        card = document.createElement("article");
+        card.className = "job-card";
+        card.dataset.id = j.id;
+        const mainWrap = document.createElement("div");
+        mainWrap.className = "job-main";
+        card.appendChild(mainWrap);
+      }
+
+      card.classList.toggle("is-playing", j.status === "playing");
+      const mainWrap = card.querySelector(".job-main");
+      mainWrap.innerHTML = buildJobMainHtml(j);
+
       const hasAudio = Boolean(j.audio_path);
-      const dur = fmtDuration(j.duration_ms);
-      return `
-        <article class="job-card ${isPlaying ? "is-playing" : ""}" data-id="${escapeHtml(j.id)}">
-          <div class="job-header">
-            <div class="job-meta">
-              ${statusBadge(j.status)}
-              <span>${escapeHtml(fmtTime(j.created_at))}</span>
-              ${j.source_label ? `<span class="badge badge-muted">${escapeHtml(j.source_label)}</span>` : ""}
-              <span>model: ${escapeHtml(j.model)}</span>
-              <span>voice: ${escapeHtml(j.voice)}</span>
-              ${dur ? `<span>長さ: ${escapeHtml(dur)}</span>` : ""}
-            </div>
-            <div class="job-actions">
-              ${hasAudio ? `<button class="btn btn-primary btn-sm" data-act="play" data-id="${escapeHtml(j.id)}">PCで再生</button>` : ""}
-              ${hasAudio ? `<a class="btn btn-secondary btn-sm" href="/admin/api/history/${encodeURIComponent(j.id)}/audio?download=1" style="text-decoration:none">WAV保存</a>` : ""}
-              ${j.status === "failed" ? `<button class="btn btn-secondary btn-sm" data-act="retry" data-id="${escapeHtml(j.id)}">リトライ</button>` : ""}
-              <button class="btn btn-danger-outline btn-sm" data-act="delete" data-id="${escapeHtml(j.id)}">削除</button>
-            </div>
-          </div>
-          <div class="job-text">${escapeHtml(j.text)}</div>
-          ${j.error_message ? `<div class="job-error">エラー: ${escapeHtml(j.error_message)}</div>` : ""}
-          ${hasAudio ? `
-            <div class="job-actions">
-              <audio controls preload="none" src="/admin/api/history/${encodeURIComponent(j.id)}/audio"></audio>
-            </div>
-          ` : ""}
-        </article>
-      `;
-    }).join("");
+      let audioWrap = card.querySelector(".job-audio-wrap");
+      if (hasAudio && !audioWrap) {
+        audioWrap = document.createElement("div");
+        audioWrap.className = "job-actions job-audio-wrap";
+        const audio = document.createElement("audio");
+        audio.controls = true;
+        audio.preload = "none";
+        audio.src = `/admin/api/history/${encodeURIComponent(j.id)}/audio`;
+        audioWrap.appendChild(audio);
+        card.appendChild(audioWrap);
+      } else if (!hasAudio && audioWrap) {
+        audioWrap.remove();
+      }
+
+      const currentAtIdx = root.children[idx];
+      if (currentAtIdx !== card) {
+        root.insertBefore(card, currentAtIdx || null);
+      }
+    });
   }
 
   $("history-list").addEventListener("click", async (e) => {
@@ -444,7 +504,7 @@
         if (msg.type === "player_state") {
           renderPlayer(msg.payload);
         } else if (msg.type === "job_created" || msg.type === "job_updated" || msg.type === "job_deleted" || msg.type === "history_pruned") {
-          loadHistory();
+          scheduleLoadHistory();
         } else if (msg.type === "settings_updated") {
           state.settings = msg.payload;
           $("toggle-autoplay").checked = Boolean(msg.payload.auto_play);

@@ -5,16 +5,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"tts-adapter/internal/irodori"
 	"tts-adapter/internal/pipeline"
 	"tts-adapter/internal/store"
 	"tts-adapter/internal/webui"
 )
+
+const adminRequestedWithHeader = "X-Requested-With"
+const adminRequestedWithValue = "tts-adapter"
 
 func (s *Servers) adminHandler() http.Handler {
 	mux := http.NewServeMux()
@@ -53,7 +60,72 @@ func (s *Servers) adminHandler() http.Handler {
 	// Embedded Web UI static files
 	mux.Handle("GET /", http.FileServer(http.FS(webui.StaticFS())))
 
-	return mux
+	return s.adminSecurityMiddleware(mux)
+}
+
+// adminSecurityMiddleware defends the local Admin UI/API against DNS rebinding and CSRF.
+func (s *Servers) adminSecurityMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+
+		// 1. Host header validation (DNS Rebinding protection)
+		if !s.isAllowedAdminHost(r.Host) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden host"})
+			return
+		}
+
+		// 2. CSRF protection for state-changing requests
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
+				if sfs != "same-origin" && sfs != "none" {
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-site request blocked"})
+					return
+				}
+			}
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+				u, err := url.Parse(origin)
+				if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !strings.EqualFold(u.Host, r.Host) {
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": "origin mismatch"})
+					return
+				}
+			}
+			if r.Header.Get(adminRequestedWithHeader) != adminRequestedWithValue {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "missing required request header"})
+				return
+			}
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Servers) isAllowedAdminHost(reqHost string) bool {
+	reqHost = strings.TrimSpace(reqHost)
+	if reqHost == "" {
+		return false
+	}
+	host, port, err := net.SplitHostPort(reqHost)
+	if err != nil {
+		host = strings.Trim(reqHost, "[]")
+		port = ""
+	}
+	hostLower := strings.ToLower(host)
+
+	bindHost, bindPort, _ := net.SplitHostPort(s.adminAddr)
+	bindHostLower := strings.ToLower(bindHost)
+
+	hostOK := hostLower == "127.0.0.1" || hostLower == "localhost" || hostLower == "::1"
+	if !hostOK && bindHostLower != "" && bindHostLower != "0.0.0.0" && bindHostLower != "::" {
+		hostOK = hostLower == bindHostLower
+	}
+	if !hostOK {
+		return false
+	}
+	if bindPort != "" && bindPort != "0" && port != "" && port != bindPort {
+		return false
+	}
+	return true
 }
 
 func (s *Servers) handleAdminInfo(w http.ResponseWriter, _ *http.Request) {
@@ -84,6 +156,20 @@ func (s *Servers) handleAdminListHistory(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+func sanitizeFilename(name string) string {
+	base := filepath.Base(name)
+	var b strings.Builder
+	for _, r := range base {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		return "audio"
+	}
+	return b.String()
+}
+
 func (s *Servers) handleAdminGetAudio(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	job, err := s.store.GetJob(id)
@@ -95,14 +181,18 @@ func (s *Servers) handleAdminGetAudio(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	fullPath := s.store.ResolveAudioPath(job.AudioPath)
+	fullPath, err := s.store.SafeResolveAudioPath(job.AudioPath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
 	if _, err := os.Stat(fullPath); err != nil {
 		http.NotFound(w, r)
 		return
 	}
 	w.Header().Set("Content-Type", "audio/wav")
 	if r.URL.Query().Get("download") == "1" {
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.wav"`, job.ID))
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.wav"`, sanitizeFilename(job.ID)))
 	}
 	http.ServeFile(w, r, fullPath)
 }
@@ -120,7 +210,14 @@ func (s *Servers) handleAdminRetry(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	job, err := s.pipeline.RetryJob(id)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "job not found"})
+		case errors.Is(err, pipeline.ErrQueueFull):
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		}
 		return
 	}
 	writeJSON(w, http.StatusAccepted, job)
@@ -141,6 +238,7 @@ func (s *Servers) handleAdminDeleteJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Servers) handleAdminTestSpeak(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var body speakRequestBody
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
@@ -158,7 +256,14 @@ func (s *Servers) handleAdminTestSpeak(w http.ResponseWriter, r *http.Request) {
 		AutoPlay:    body.AutoPlay,
 	})
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		switch {
+		case errors.Is(err, pipeline.ErrTextRequired), errors.Is(err, pipeline.ErrTextTooLong):
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		case errors.Is(err, pipeline.ErrQueueFull):
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
 		return
 	}
 	writeJSON(w, http.StatusAccepted, job)
@@ -185,6 +290,7 @@ func (s *Servers) handleAdminPlayerStop(w http.ResponseWriter, _ *http.Request) 
 }
 
 func (s *Servers) handleAdminPlayerConfig(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var body struct {
 		Volume   *float64 `json:"volume"`
 		Muted    *bool    `json:"muted"`
@@ -233,6 +339,7 @@ func (s *Servers) handleAdminListKeys(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Servers) handleAdminCreateKey(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var body struct {
 		Name string `json:"name"`
 	}
@@ -284,10 +391,17 @@ func (s *Servers) handleAdminGetSettings(w http.ResponseWriter, _ *http.Request)
 }
 
 func (s *Servers) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var body store.Settings
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
+	}
+	if strings.TrimSpace(body.IrodoriBaseURL) != "" {
+		if err := irodori.ValidateBaseURL(body.IrodoriBaseURL); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
 	}
 	saved, err := s.store.SaveSettings(body)
 	if err != nil {
@@ -305,6 +419,9 @@ func (s *Servers) handleAdminIrodoriHealth(w http.ResponseWriter, r *http.Reques
 	if baseURL == "" {
 		cfg, _ := s.store.GetSettings()
 		baseURL = cfg.IrodoriBaseURL
+	} else if err := irodori.ValidateBaseURL(baseURL); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
 	}
 	res := s.irodori.CheckHealth(r.Context(), baseURL)
 	writeJSON(w, http.StatusOK, res)

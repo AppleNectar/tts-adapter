@@ -4,13 +4,17 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
+
+var ErrInvalidAudioPath = errors.New("invalid audio path")
 
 type Store struct {
 	db       *sql.DB
@@ -59,8 +63,32 @@ func (s *Store) AudioDir() string {
 	return s.audioDir
 }
 
+// SafeResolveAudioPath resolves relPath under audioDir and rejects directory traversal.
+func (s *Store) SafeResolveAudioPath(relPath string) (string, error) {
+	if strings.TrimSpace(relPath) == "" {
+		return "", ErrInvalidAudioPath
+	}
+	baseAbs, err := filepath.Abs(s.audioDir)
+	if err != nil {
+		return "", err
+	}
+	targetAbs, err := filepath.Abs(filepath.Join(baseAbs, filepath.FromSlash(relPath)))
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(baseAbs, targetAbs)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", ErrInvalidAudioPath
+	}
+	return targetAbs, nil
+}
+
 func (s *Store) ResolveAudioPath(relPath string) string {
-	return filepath.Join(s.audioDir, filepath.FromSlash(relPath))
+	p, err := s.SafeResolveAudioPath(relPath)
+	if err != nil {
+		return ""
+	}
+	return p
 }
 
 func (s *Store) migrate() error {

@@ -87,8 +87,8 @@ func (s *Store) ListJobs(f JobFilter) ([]Job, int, error) {
 	var args []any
 
 	if q := strings.TrimSpace(f.Query); q != "" {
-		conds = append(conds, `(text LIKE ? OR source_label LIKE ?)`)
-		like := "%" + q + "%"
+		conds = append(conds, `(text LIKE ? ESCAPE '\' OR source_label LIKE ? ESCAPE '\')`)
+		like := "%" + escapeLike(q) + "%"
 		args = append(args, like, like)
 	}
 	if st := strings.TrimSpace(f.Status); st != "" && st != "all" {
@@ -139,11 +139,18 @@ func (s *Store) UpdateJobStatus(id, status, errMsg string) error {
 
 func (s *Store) MarkJobSynthesized(id, audioPath string, durationMs int64) error {
 	now := nowRFC3339()
-	_, err := s.db.Exec(
+	res, err := s.db.Exec(
 		`UPDATE jobs SET status = ?, audio_path = ?, duration_ms = ?, error_message = '', synthesized_at = ? WHERE id = ?`,
 		StatusReady, audioPath, durationMs, now, id,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 func (s *Store) MarkJobPlaying(id string) error {
@@ -166,7 +173,9 @@ func (s *Store) DeleteJob(id string) error {
 		return fmt.Errorf("delete job: %w", err)
 	}
 	if j.AudioPath != "" {
-		_ = os.Remove(s.ResolveAudioPath(j.AudioPath))
+		if full, err := s.SafeResolveAudioPath(j.AudioPath); err == nil {
+			_ = os.Remove(full)
+		}
 	}
 	return nil
 }
@@ -204,12 +213,19 @@ func (s *Store) PruneOldJobs(maxHistory int) (int, error) {
 	for _, v := range victims {
 		if _, err := s.db.Exec(`DELETE FROM jobs WHERE id = ?`, v.id); err == nil {
 			if v.audioPath != "" {
-				_ = os.Remove(s.ResolveAudioPath(v.audioPath))
+				if full, err := s.SafeResolveAudioPath(v.audioPath); err == nil {
+					_ = os.Remove(full)
+				}
 			}
 			deleted++
 		}
 	}
 	return deleted, nil
+}
+
+func escapeLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
 }
 
 type rowScanner interface {

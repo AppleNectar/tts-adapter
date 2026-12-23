@@ -11,12 +11,50 @@ import (
 	"tts-adapter/internal/store"
 )
 
+// publicJobView is the sanitized job representation returned on the external API.
+// Internal file paths and raw backend error messages are intentionally omitted.
+type publicJobView struct {
+	ID            string  `json:"id"`
+	Text          string  `json:"text"`
+	Model         string  `json:"model"`
+	Voice         string  `json:"voice"`
+	AutoPlay      bool    `json:"auto_play"`
+	Status        string  `json:"status"`
+	DurationMs    int64   `json:"duration_ms"`
+	Error         string  `json:"error,omitempty"`
+	CreatedAt     string  `json:"created_at"`
+	SynthesizedAt *string `json:"synthesized_at,omitempty"`
+	PlayedAt      *string `json:"played_at,omitempty"`
+}
+
+func toPublicJob(j *store.Job) publicJobView {
+	v := publicJobView{
+		ID:            j.ID,
+		Text:          j.Text,
+		Model:         j.Model,
+		Voice:         j.Voice,
+		AutoPlay:      j.AutoPlay,
+		Status:        j.Status,
+		DurationMs:    j.DurationMs,
+		CreatedAt:     j.CreatedAt,
+		SynthesizedAt: j.SynthesizedAt,
+		PlayedAt:      j.PlayedAt,
+	}
+	if j.Status == store.StatusFailed {
+		v.Error = "synthesis failed"
+	}
+	return v
+}
+
 func (s *Servers) publicHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.handlePublicHealth)
 	mux.HandleFunc("POST /api/v1/speak", s.requireAPIKey(s.handlePublicSpeak))
 	mux.HandleFunc("GET /api/v1/jobs/{id}", s.requireAPIKey(s.handlePublicGetJob))
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		mux.ServeHTTP(w, r)
+	})
 }
 
 type authedHandler func(w http.ResponseWriter, r *http.Request, key *store.APIKey)
@@ -53,12 +91,10 @@ func extractAPIKey(r *http.Request) string {
 	return ""
 }
 
-func (s *Servers) handlePublicHealth(w http.ResponseWriter, r *http.Request) {
-	cfg, _ := s.store.GetSettings()
-	irodoriHealth := s.irodori.CheckHealth(r.Context(), cfg.IrodoriBaseURL)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":  "ok",
-		"irodori": irodoriHealth,
+// handlePublicHealth returns minimal liveness status without exposing internal topology or errors.
+func (s *Servers) handlePublicHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status": "ok",
 	})
 }
 
@@ -91,18 +127,25 @@ func (s *Servers) handlePublicSpeak(w http.ResponseWriter, r *http.Request, key 
 		AutoPlay:    body.AutoPlay,
 	})
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		switch {
+		case errors.Is(err, pipeline.ErrTextRequired), errors.Is(err, pipeline.ErrTextTooLong):
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		case errors.Is(err, pipeline.ErrQueueFull):
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
+		}
 		return
 	}
 
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"job_id": job.ID,
 		"status": job.Status,
-		"job":    job,
+		"job":    toPublicJob(job),
 	})
 }
 
-func (s *Servers) handlePublicGetJob(w http.ResponseWriter, r *http.Request, _ *store.APIKey) {
+func (s *Servers) handlePublicGetJob(w http.ResponseWriter, r *http.Request, key *store.APIKey) {
 	id := r.PathValue("id")
 	job, err := s.store.GetJob(id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -110,8 +153,13 @@ func (s *Servers) handlePublicGetJob(w http.ResponseWriter, r *http.Request, _ *
 		return
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal server error"})
 		return
 	}
-	writeJSON(w, http.StatusOK, job)
+	// Enforce ownership: each API key can only inspect jobs it created.
+	if job.APIKeyID == nil || *job.APIKeyID != key.ID {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "job not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, toPublicJob(job))
 }

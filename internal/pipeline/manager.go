@@ -2,17 +2,29 @@ package pipeline
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"tts-adapter/internal/events"
 	"tts-adapter/internal/irodori"
 	"tts-adapter/internal/player"
 	"tts-adapter/internal/store"
+)
+
+const MaxTextRunes = 4000
+
+var (
+	ErrTextRequired    = errors.New("text is required")
+	ErrTextTooLong     = fmt.Errorf("text exceeds maximum length of %d characters", MaxTextRunes)
+	ErrQueueFull       = errors.New("synthesis queue is full, please try again later")
+	ErrJobNotRetryable = errors.New("only failed jobs can be retried")
 )
 
 type SubmitRequest struct {
@@ -80,7 +92,10 @@ func (m *Manager) Player() *player.Player {
 func (m *Manager) Submit(req SubmitRequest) (*store.Job, error) {
 	text := strings.TrimSpace(req.Text)
 	if text == "" {
-		return nil, fmt.Errorf("text is required")
+		return nil, ErrTextRequired
+	}
+	if utf8.RuneCountInString(text) > MaxTextRunes {
+		return nil, ErrTextTooLong
 	}
 
 	cfg, err := m.store.GetSettings()
@@ -116,8 +131,12 @@ func (m *Manager) Submit(req SubmitRequest) (*store.Job, error) {
 		return nil, err
 	}
 
+	if !m.tryEnqueueSynth(job.ID) {
+		_ = m.store.DeleteJob(job.ID)
+		return nil, ErrQueueFull
+	}
+
 	m.broker.Publish("job_created", job)
-	m.enqueueSynth(job.ID)
 	return job, nil
 }
 
@@ -126,15 +145,21 @@ func (m *Manager) RetryJob(jobID string) (*store.Job, error) {
 	if err != nil {
 		return nil, err
 	}
+	if job.Status != store.StatusFailed {
+		return nil, ErrJobNotRetryable
+	}
 	if err := m.store.UpdateJobStatus(job.ID, store.StatusQueued, ""); err != nil {
 		return nil, err
+	}
+	if !m.tryEnqueueSynth(job.ID) {
+		_ = m.store.UpdateJobStatus(job.ID, store.StatusFailed, ErrQueueFull.Error())
+		return nil, ErrQueueFull
 	}
 	job, err = m.store.GetJob(jobID)
 	if err != nil {
 		return nil, err
 	}
 	m.broker.Publish("job_updated", job)
-	m.enqueueSynth(job.ID)
 	return job, nil
 }
 
@@ -146,7 +171,10 @@ func (m *Manager) ReplayJob(jobID string) error {
 	if job.AudioPath == "" {
 		return fmt.Errorf("audio file not available for this job")
 	}
-	fullPath := m.store.ResolveAudioPath(job.AudioPath)
+	fullPath, err := m.store.SafeResolveAudioPath(job.AudioPath)
+	if err != nil {
+		return fmt.Errorf("invalid audio path: %w", err)
+	}
 	if _, err := os.Stat(fullPath); err != nil {
 		return fmt.Errorf("audio file missing on disk: %w", err)
 	}
@@ -158,13 +186,12 @@ func (m *Manager) ReplayJob(jobID string) error {
 	return nil
 }
 
-func (m *Manager) enqueueSynth(jobID string) {
+func (m *Manager) tryEnqueueSynth(jobID string) bool {
 	select {
 	case m.synthCh <- jobID:
+		return true
 	default:
-		go func() {
-			m.synthCh <- jobID
-		}()
+		return false
 	}
 }
 
@@ -210,7 +237,12 @@ func (m *Manager) processJob(ctx context.Context, jobID string) {
 
 	dateDir := time.Now().Format("2006-01-02")
 	relPath := filepath.ToSlash(filepath.Join(dateDir, jobID+".wav"))
-	fullPath := m.store.ResolveAudioPath(relPath)
+	fullPath, err := m.store.SafeResolveAudioPath(relPath)
+	if err != nil {
+		_ = m.store.UpdateJobStatus(jobID, store.StatusFailed, fmt.Sprintf("invalid path: %v", err))
+		m.publishJob(jobID)
+		return
+	}
 
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
 		_ = m.store.UpdateJobStatus(jobID, store.StatusFailed, fmt.Sprintf("mkdir: %v", err))
@@ -229,6 +261,11 @@ func (m *Manager) processJob(ctx context.Context, jobID string) {
 	}
 
 	if err := m.store.MarkJobSynthesized(jobID, relPath, durationMs); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			// Job was deleted while synthesizing; clean up orphaned WAV file.
+			_ = os.Remove(fullPath)
+			return
+		}
 		log.Printf("[pipeline] mark synthesized error: %v", err)
 	}
 	m.publishJob(jobID)
