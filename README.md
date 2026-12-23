@@ -144,6 +144,95 @@ curl.exe -X POST http://127.0.0.1:8090/api/v1/speak `
 
 ---
 
+## Cloudflare Tunnel を使った外部公開（設定例）
+
+### 前提条件
+- Cloudflare アカウントおよび Cloudflare で DNS 管理しているドメインがあること
+- `tts-adapter.exe` をデフォルト設定（受信API `127.0.0.1:8090` / 管理画面 `127.0.0.1:8091`）で起動すること
+  - `0.0.0.0` に広げず `127.0.0.1:8090` 待ち受けのままにすることで、公開面を Tunnel 経由のみに集約でき、Windows ファイアウォールの受信許可も不要になります。
+- **公開するのは `127.0.0.1:8090` のみ**（管理画面 `8091` や `irodori-cpu` `8080` は公開しないこと）
+- 転送先 URL には `localhost:8090` ではなく必ず **`127.0.0.1:8090`** を指定すること
+  - Windows 環境では `localhost` が IPv6（`::1`）に解決され、`502 Bad Gateway` になる場合があります。
+- `cloudflared` の導入（Windows の例）:
+  ```powershell
+  winget install --id Cloudflare.cloudflared --exact
+  ```
+
+### 方法1：Cloudflare ダッシュボードで設定する場合（リモート管理）
+1. Cloudflare ダッシュボードの **「ネットワーク → Tunnels」** からトンネルを作成し、画面の案内に従って本PCの `cloudflared` を接続する。
+2. 作成したトンネルの **ルート（パブリックホスト名）** を追加する：
+   - **サブドメイン / ドメイン**: 未使用のサブドメイン（例: `tts` / `example.com`）※ 既存の DNS レコードと重複不可
+   - **パス（任意）**: `api/v1`（または空欄）
+   - **サービス タイプ**: `HTTP`
+   - **サービス URL**: `127.0.0.1:8090`
+
+### 方法2：`cloudflared` CLI で設定する場合（ローカル設定ファイル管理）
+
+```powershell
+# 1. Cloudflare アカウントへログイン（ブラウザ認証が開き cert.pem が保存されます）
+cloudflared tunnel login
+
+# 2. トンネルを作成（出力される Tunnel UUID を控える）
+cloudflared tunnel create tts-adapter
+
+# 3. DNS レコード（CNAME）をトンネルに紐付け
+cloudflared tunnel route dns tts-adapter tts.example.com
+```
+
+次に `%USERPROFILE%\.cloudflared\config.yml` を作成します（`<TUNNEL_UUID>` と `<ユーザー名>` は環境に合わせて置き換え）：
+
+```yaml
+tunnel: <TUNNEL_UUID>
+credentials-file: C:\Users\<ユーザー名>\.cloudflared\<TUNNEL_UUID>.json
+
+ingress:
+  - hostname: tts.example.com
+    path: ^/api/v1(/.*)?$
+    service: http://127.0.0.1:8090
+  - service: http_status:404
+```
+
+トンネルを起動します：
+
+```powershell
+# フォアグラウンドで起動して動作確認
+cloudflared tunnel run tts-adapter
+
+# （任意）Windows サービスとして常駐登録する場合（管理者権限 PowerShell）
+cloudflared service install
+```
+
+### 推奨：WAF でのエッジ保護（セキュリティ ルール）
+対象ドメインの管理画面から **「セキュリティ → セキュリティ ルール → ルールを作成」** を開き、以下を設定しておくと `tts-adapter` に到達する前に Cloudflare エッジで不正アクセスを遮断できます。
+
+- **カスタムルール（`X-API-Key` 1本でエッジ遮断と本アプリ認証を両立する例）**
+  - アクション: **ブロック（Block）**
+  - 式（厳密一致・少数クライアント向け）:
+    ```text
+    (http.host eq "tts.example.com" and not any(http.request.headers["x-api-key"][*] eq "ttsa_ここに発行したAPIキー"))
+    ```
+  - 式（プレフィックス一致・管理画面からキーを頻繁に増減する場合）:
+    ```text
+    (http.host eq "tts.example.com" and not any(starts_with(http.request.headers["x-api-key"][*], "ttsa_")))
+    ```
+  - ※ ブラウザログイン型の Cloudflare Access は API クライアントをログイン画面へリダイレクトして失敗させるため被せないでください（Cloudflare 側でも二重認証したい場合は Service Token を使用）。
+- **レート制限ルール**: `http.host eq "tts.example.com" and http.request.uri.path eq "/api/v1/speak"` に対して連打制限（例: 10秒間に10回超でブロック）を設定。
+
+### 開通確認
+
+```powershell
+# 疎通確認（認証不要・カスタムルールで全パス制限している場合は X-API-Key を付与）
+curl.exe https://tts.example.com/api/v1/health
+
+# 音声生成＆自動再生テスト
+curl.exe -X POST https://tts.example.com/api/v1/speak `
+  -H "X-API-Key: <発行したAPIキー>" `
+  -H "Content-Type: application/json" `
+  -d '{"text":"Cloudflare Tunnel 経由のテストです。"}'
+```
+
+---
+
 ## セキュリティ・利用時の注意点
 
 ### 1. 公開範囲の制限（重要）
