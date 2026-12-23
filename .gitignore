@@ -1,0 +1,5 @@
+/tts-adapter.exe
+/data/
+*.db
+*.db-shm
+*.db-wal

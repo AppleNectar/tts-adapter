@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TTS Adapter — 管理コンソール</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <h1>TTS Adapter</h1>
+      <span id="public-addr-badge" class="badge badge-muted">API: ...</span>
+    </div>
+    <div class="topbar-right">
+      <button id="irodori-status-btn" class="status-pill status-unknown" title="クリックで irodori-cpu の疎通を再確認">
+        <span class="dot"></span>
+        <span id="irodori-status-text">irodori-cpu 確認中...</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- 常設プレイヤーバー -->
+  <section class="player-bar">
+    <div class="player-now">
+      <span id="player-state-badge" class="badge badge-muted">待機中</span>
+      <span id="player-current-text" class="current-text">再生中の音声はありません</span>
+      <span id="player-queue-badge" class="badge badge-info hidden">待機: 0</span>
+    </div>
+    <div class="player-controls">
+      <button id="btn-pause-resume" class="btn btn-secondary" title="一時停止 / 再開">一時停止</button>
+      <button id="btn-skip" class="btn btn-secondary" title="現在の音声をスキップ">スキップ</button>
+      <button id="btn-stop" class="btn btn-danger-outline" title="再生と待機キューをすべて停止">全停止</button>
+      <label class="toggle-inline" title="受信した音声を自動でPC再生する">
+        <input type="checkbox" id="toggle-autoplay" checked />
+        <span>自動再生</span>
+      </label>
+      <label class="toggle-inline" title="ミュート">
+        <input type="checkbox" id="toggle-mute" />
+        <span>ミュート</span>
+      </label>
+      <div class="volume-wrap">
+        <span>音量</span>
+        <input type="range" id="range-volume" min="0" max="100" value="85" />
+        <span id="volume-label">85%</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ナビゲーションタブ -->
+  <nav class="tabs">
+    <button class="tab active" data-tab="history">履歴・再生</button>
+    <button class="tab" data-tab="keys">APIキー管理</button>
+    <button class="tab" data-tab="settings">設定・疎通確認</button>
+  </nav>
+
+  <main class="container">
+    <!-- タブ1: 履歴・再生 -->
+    <section id="tab-history" class="tab-panel active">
+      <div class="card test-speak-card">
+        <form id="test-speak-form" class="inline-form">
+          <input type="text" id="test-speak-text" placeholder="テスト読み上げテキストを入力して送信..." required />
+          <button type="submit" class="btn btn-primary">送信・生成</button>
+        </form>
+      </div>
+
+      <div class="toolbar">
+        <input type="search" id="history-search" placeholder="テキストや送信元で検索..." />
+        <select id="history-status">
+          <option value="all">すべてのステータス</option>
+          <option value="queued">待機中 (queued)</option>
+          <option value="synthesizing">生成中 (synthesizing)</option>
+          <option value="ready">生成済 (ready)</option>
+          <option value="playing">再生中 (playing)</option>
+          <option value="played">再生済 (played)</option>
+          <option value="failed">失敗 (failed)</option>
+        </select>
+        <button id="btn-refresh-history" class="btn btn-secondary">更新</button>
+        <span id="history-count" class="muted">0 件</span>
+      </div>
+
+      <div id="history-list" class="history-list"></div>
+    </section>
+
+    <!-- タブ2: APIキー管理 -->
+    <section id="tab-keys" class="tab-panel">
+      <div class="card">
+        <h2>新しいAPIキーを発行</h2>
+        <p class="muted">外部からのテキスト送信（<code>POST /api/v1/speak</code>）には、ここで発行したAPIキーが必須です。</p>
+        <form id="create-key-form" class="inline-form">
+          <input type="text" id="new-key-name" placeholder="用途名 (例: OBS通知, CIスクリプト)" required />
+          <button type="submit" class="btn btn-primary">APIキー発行</button>
+        </form>
+
+        <div id="created-key-box" class="alert-box hidden">
+          <div class="alert-title">APIキーが発行されました（この平文キーは二度と表示されません）</div>
+          <div class="code-copy-row">
+            <code id="created-key-value"></code>
+            <button id="btn-copy-key" class="btn btn-primary btn-sm">コピー</button>
+          </div>
+          <div class="sample-curl">
+            <div class="muted">送信例 (curl):</div>
+            <pre id="created-key-curl"></pre>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>発行済みAPIキー一覧</h2>
+        <div id="keys-list" class="keys-list"></div>
+      </div>
+    </section>
+
+    <!-- タブ3: 設定・疎通確認 -->
+    <section id="tab-settings" class="tab-panel">
+      <div class="card">
+        <h2>irodori-cpu 接続設定</h2>
+        <form id="settings-form" class="settings-form">
+          <label>
+            <span>irodori-cpu Base URL</span>
+            <div class="inline-form">
+              <input type="url" id="set-irodori-url" placeholder="http://127.0.0.1:8080" required />
+              <button type="button" id="btn-test-irodori" class="btn btn-secondary">疎通テスト</button>
+            </div>
+          </label>
+          <div id="irodori-test-result" class="test-result hidden"></div>
+
+          <div class="grid-2">
+            <label>
+              <span>デフォルト Model</span>
+              <input type="text" id="set-default-model" placeholder="irodori-tts-v5-mf" required />
+            </label>
+            <label>
+              <span>デフォルト Voice</span>
+              <input type="text" id="set-default-voice" placeholder="none" required />
+            </label>
+          </div>
+
+          <div class="grid-2">
+            <label>
+              <span>履歴の最大保持件数（0で無制限）</span>
+              <input type="number" id="set-max-history" min="0" max="10000" value="500" />
+            </label>
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">設定を保存</button>
+            <span id="settings-saved-msg" class="saved-msg hidden">保存しました</span>
+          </div>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
