@@ -149,7 +149,19 @@ func TestEndToEndAndSecurity(t *testing.T) {
 		t.Fatalf("expected 403 for cross-site Sec-Fetch-Site, got %d", sfsResp.StatusCode)
 	}
 
-	// 4c. DNS Rebinding (evil Host header) must be rejected (403)
+	// 4c. Cross-site GET to /admin/api/* must be rejected (403)
+	sfsGetReq, _ := http.NewRequest(http.MethodGet, admSrv.URL+"/admin/api/keys", nil)
+	sfsGetReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	sfsGetResp, err := http.DefaultClient.Do(sfsGetReq)
+	if err != nil {
+		t.Fatalf("sfs get: %v", err)
+	}
+	sfsGetResp.Body.Close()
+	if sfsGetResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site GET to /admin/api/*, got %d", sfsGetResp.StatusCode)
+	}
+
+	// 4d. DNS Rebinding (evil Host header) and strict port validation
 	rebindReq, _ := http.NewRequest(http.MethodGet, admSrv.URL+"/admin/api/keys", nil)
 	rebindReq.Host = "evil.example:8091"
 	rebindResp, err := http.DefaultClient.Do(rebindReq)
@@ -161,7 +173,15 @@ func TestEndToEndAndSecurity(t *testing.T) {
 		t.Fatalf("expected 403 for DNS rebinding Host, got %d", rebindResp.StatusCode)
 	}
 
-	// 4d. Invalid scheme for irodori_base_url must be rejected (400)
+	strictSrv := &Servers{adminAddr: "127.0.0.1:8091"}
+	if strictSrv.isAllowedAdminHost("127.0.0.1") {
+		t.Fatalf("expected missing port to be rejected when bound to non-80 port")
+	}
+	if !strictSrv.isAllowedAdminHost("127.0.0.1:8091") || !strictSrv.isAllowedAdminHost("localhost:8091") {
+		t.Fatalf("expected matching local host:port to be allowed")
+	}
+
+	// 4e. Invalid scheme for irodori_base_url must be rejected (400)
 	badURLResp := adminRequest(t, http.MethodGet, admSrv.URL+"/admin/api/irodori/health?base_url=file:///etc/passwd", nil)
 	badURLResp.Body.Close()
 	if badURLResp.StatusCode != http.StatusBadRequest {

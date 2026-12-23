@@ -375,7 +375,12 @@ func (p *Player) playOne(item Item) {
 	case <-doneCh:
 		completed = true
 	case <-skipCh:
-		completed = false
+		select {
+		case <-doneCh:
+			completed = true
+		default:
+			completed = false
+		}
 	}
 
 	p.mu.Lock()

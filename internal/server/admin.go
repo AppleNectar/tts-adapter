@@ -75,7 +75,17 @@ func (s *Servers) adminSecurityMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// 2. CSRF protection for state-changing requests
+		// 2. Cross-site fetch protection on /admin/api/* (including GET audio/JSON/SSE)
+		if strings.HasPrefix(r.URL.Path, "/admin/api/") {
+			if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
+				if sfs != "same-origin" && sfs != "none" {
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-site request blocked"})
+					return
+				}
+			}
+		}
+
+		// 3. CSRF protection for state-changing requests
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
 			if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
 				if sfs != "same-origin" && sfs != "none" {
@@ -122,8 +132,14 @@ func (s *Servers) isAllowedAdminHost(reqHost string) bool {
 	if !hostOK {
 		return false
 	}
-	if bindPort != "" && bindPort != "0" && port != "" && port != bindPort {
-		return false
+	if bindPort != "" && bindPort != "0" {
+		if port == "" {
+			if bindPort != "80" {
+				return false
+			}
+		} else if port != bindPort {
+			return false
+		}
 	}
 	return true
 }
@@ -433,6 +449,11 @@ func (s *Servers) handleAdminEvents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+
+	// Clear connection deadlines for long-lived SSE stream.
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
