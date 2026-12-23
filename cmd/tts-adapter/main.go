@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -18,8 +19,14 @@ import (
 	"tts-adapter/internal/tray"
 )
 
+var version = "dev"
+
 func main() {
 	cfg := config.Parse()
+	if cfg.ShowVersion {
+		fmt.Printf("tts-adapter %s\n", version)
+		return
+	}
 
 	st, err := store.Open(cfg.DataDir)
 	if err != nil {

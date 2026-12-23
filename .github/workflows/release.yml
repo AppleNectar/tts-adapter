@@ -1,0 +1,54 @@
+name: Release Windows Binary
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet and Test
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go vet ./...
+          go test -v ./...
+
+      - name: Build Windows Single Binary
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $ver = "${{ github.ref_name }}"
+          go build -trimpath -ldflags="-s -w -H windowsgui -X main.version=$ver" -o dist/tts-adapter-windows-amd64.exe ./cmd/tts-adapter
+          $hash = (Get-FileHash -Algorithm SHA256 dist/tts-adapter-windows-amd64.exe).Hash.ToLower()
+          "$hash  tts-adapter-windows-amd64.exe" | Out-File -FilePath dist/SHA256SUMS.txt -Encoding ascii -NoNewline
+          Get-Item dist/* | Select-Object Name, Length
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" `
+            dist/tts-adapter-windows-amd64.exe `
+            dist/SHA256SUMS.txt `
+            --title "${{ github.ref_name }}" `
+            --generate-notes
