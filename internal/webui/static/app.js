@@ -115,6 +115,22 @@
   $("irodori-status-btn").addEventListener("click", () => checkIrodoriHealth());
 
   // --- Player UI ---
+  function currentMasterVolume() {
+    const raw = Number($("range-volume").value);
+    if (Number.isNaN(raw)) return 0.85;
+    return Math.min(1, Math.max(0, raw / 100));
+  }
+
+  function applyBrowserAudioVolume(audio) {
+    if (!audio) return;
+    audio.volume = currentMasterVolume();
+    audio.muted = Boolean($("toggle-mute").checked);
+  }
+
+  function syncAllBrowserAudioVolume() {
+    document.querySelectorAll("#history-list audio").forEach(applyBrowserAudioVolume);
+  }
+
   function renderPlayer(p) {
     if (!p) return;
     state.player = p;
@@ -147,6 +163,7 @@
     $("range-volume").value = String(volPct);
     $("volume-label").textContent = `${volPct}%`;
     $("toggle-mute").checked = Boolean(p.muted);
+    syncAllBrowserAudioVolume();
   }
 
   $("btn-pause-resume").addEventListener("click", async () => {
@@ -172,6 +189,7 @@
   });
 
   $("toggle-mute").addEventListener("change", async (e) => {
+    syncAllBrowserAudioVolume();
     const res = await api("/admin/api/player/config", {
       method: "PUT",
       body: JSON.stringify({ muted: e.target.checked }),
@@ -183,6 +201,7 @@
   $("range-volume").addEventListener("input", (e) => {
     const pct = Number(e.target.value);
     $("volume-label").textContent = `${pct}%`;
+    syncAllBrowserAudioVolume();
     clearTimeout(volTimer);
     volTimer = setTimeout(async () => {
       const res = await api("/admin/api/player/config", {
@@ -291,6 +310,7 @@
         audio.controls = true;
         audio.preload = "none";
         audio.src = `/admin/api/history/${encodeURIComponent(j.id)}/audio`;
+        applyBrowserAudioVolume(audio);
         audioWrap.appendChild(audio);
         card.appendChild(audioWrap);
       } else if (!hasAudio && audioWrap) {
