@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"tts-adapter/internal/embedded"
 	"tts-adapter/internal/events"
 	"tts-adapter/internal/irodori"
 	"tts-adapter/internal/player"
@@ -37,24 +38,26 @@ type SubmitRequest struct {
 }
 
 type Manager struct {
-	store   *store.Store
-	irodori *irodori.Client
-	player  *player.Player
-	broker  *events.Broker
-	synthCh chan string
+	store    *store.Store
+	irodori  *irodori.Client
+	embedded *embedded.Manager
+	player   *player.Player
+	broker   *events.Broker
+	synthCh  chan string
 }
 
-func NewManager(st *store.Store, ic *irodori.Client, broker *events.Broker) (*Manager, error) {
+func NewManager(st *store.Store, ic *irodori.Client, emb *embedded.Manager, broker *events.Broker) (*Manager, error) {
 	cfg, err := st.GetSettings()
 	if err != nil {
 		return nil, err
 	}
 
 	m := &Manager{
-		store:   st,
-		irodori: ic,
-		broker:  broker,
-		synthCh: make(chan string, 256),
+		store:    st,
+		irodori:  ic,
+		embedded: emb,
+		broker:   broker,
+		synthCh:  make(chan string, 256),
 	}
 
 	m.player = player.New(cfg.Volume, cfg.Muted, player.Hooks{
@@ -222,7 +225,15 @@ func (m *Manager) processJob(ctx context.Context, jobID string) {
 		return
 	}
 
-	audioBytes, err := m.irodori.Synthesize(ctx, cfg.IrodoriBaseURL, irodori.SpeechRequest{
+	baseURL, apiKey, err := m.resolveBackend(ctx, cfg)
+	if err != nil {
+		log.Printf("[pipeline] resolve backend failed (job=%s): %v", jobID, err)
+		_ = m.store.UpdateJobStatus(jobID, store.StatusFailed, err.Error())
+		m.publishJob(jobID)
+		return
+	}
+
+	audioBytes, err := m.irodori.SynthesizeWithKey(ctx, baseURL, apiKey, irodori.SpeechRequest{
 		Model:          job.Model,
 		Input:          job.Text,
 		Voice:          job.Voice,
@@ -283,6 +294,35 @@ func (m *Manager) processJob(ctx context.Context, jobID string) {
 	if latestCfg.MaxHistory > 0 {
 		if deleted, err := m.store.PruneOldJobs(latestCfg.MaxHistory); err == nil && deleted > 0 {
 			m.broker.Publish("history_pruned", map[string]int{"deleted": deleted})
+		}
+	}
+}
+
+func (m *Manager) resolveBackend(ctx context.Context, cfg store.Settings) (string, string, error) {
+	if cfg.BackendMode != store.BackendModeEmbedded {
+		return cfg.IrodoriBaseURL, "", nil
+	}
+	if m.embedded == nil {
+		return "", "", fmt.Errorf("内蔵エンジンが初期化されていません")
+	}
+
+	// If the embedded engine is currently starting up (loading model weights), wait briefly.
+	deadline := time.Now().Add(90 * time.Second)
+	for {
+		if baseURL, apiKey, ok := m.embedded.Endpoint(); ok {
+			return baseURL, apiKey, nil
+		}
+		st := m.embedded.Status()
+		if st.State != embedded.StateStarting || time.Now().After(deadline) {
+			if st.LastError != "" {
+				return "", "", fmt.Errorf("内蔵エンジンが起動していません: %s", st.LastError)
+			}
+			return "", "", fmt.Errorf("内蔵エンジンが停止しています。管理画面の「内蔵エンジン」タブからモデルを取得・起動してください")
+		}
+		select {
+		case <-ctx.Done():
+			return "", "", ctx.Err()
+		case <-time.After(250 * time.Millisecond):
 		}
 	}
 }

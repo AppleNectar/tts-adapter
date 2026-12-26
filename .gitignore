@@ -1,5 +1,9 @@
 /tts-adapter.exe
+/tts-adapter.exe~
 /data/
+/dist/
 *.db
 *.db-shm
 *.db-wal
+/internal/embedded/bin/irodori-cpu-windows.exe.gz
+/internal/embedded/bin/meta.json

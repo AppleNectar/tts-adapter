@@ -3,6 +3,8 @@
     publicAddr: "",
     player: null,
     settings: null,
+    embedded: null,
+    logs: [],
     jobs: [],
   };
 
@@ -13,18 +15,18 @@
     el.textContent = msg;
     el.classList.remove("hidden");
     clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => el.classList.add("hidden"), 2600);
+    showToast._t = setTimeout(() => el.classList.add("hidden"), 2800);
   }
 
   async function api(path, opts = {}) {
-    const res = await fetch(path, {
-      ...opts,
-      headers: {
-        "Content-Type": "application/json",
-        "X-Requested-With": "tts-adapter",
-        ...(opts.headers || {}),
-      },
-    });
+    const headers = {
+      "X-Requested-With": "tts-adapter",
+      ...(opts.headers || {}),
+    };
+    if (!(opts.body instanceof FormData) && !headers["Content-Type"]) {
+      headers["Content-Type"] = "application/json";
+    }
+    const res = await fetch(path, { ...opts, headers });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.error || `HTTP ${res.status}`);
@@ -54,6 +56,14 @@
     return `${(ms / 1000).toFixed(1)}s`;
   }
 
+  function fmtBytes(bytes) {
+    if (!bytes || bytes <= 0) return "0 B";
+    if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(2)} GB`;
+    if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`;
+    if (bytes >= 1e3) return `${(bytes / 1e3).toFixed(1)} KB`;
+    return `${bytes} B`;
+  }
+
   function statusBadge(status) {
     const map = {
       queued: ["待機中", "badge-muted"],
@@ -76,10 +86,14 @@
       $(`tab-${btn.dataset.tab}`).classList.add("active");
       if (btn.dataset.tab === "keys") loadKeys();
       if (btn.dataset.tab === "settings") loadSettings();
+      if (btn.dataset.tab === "embedded") {
+        loadEmbeddedStatus();
+        loadEmbeddedLogs();
+      }
     });
   });
 
-  // --- Server info & irodori health ---
+  // --- Server info & backend health ---
   async function loadInfo() {
     try {
       const info = await api("/admin/api/info");
@@ -91,23 +105,29 @@
   async function checkIrodoriHealth(customUrl = "") {
     const pill = $("irodori-status-btn");
     const txt = $("irodori-status-text");
+    const modeLabel = customUrl
+      ? "外部"
+      : (state.settings?.backend_mode === "embedded" ? "内蔵" : "外部");
     pill.className = "status-pill status-unknown";
-    txt.textContent = "irodori-cpu 確認中...";
+    txt.textContent = `[${modeLabel}] 確認中...`;
 
     try {
       const qs = customUrl ? `?base_url=${encodeURIComponent(customUrl)}` : "";
       const res = await api(`/admin/api/irodori/health${qs}`);
       if (res.reachable) {
         pill.className = "status-pill status-ok";
-        txt.textContent = `irodori-cpu 接続OK (${res.latency_ms}ms)`;
+        txt.textContent = `[${modeLabel}] 稼働中 (${res.latency_ms}ms)`;
+      } else if (!customUrl && state.settings?.backend_mode === "embedded" && state.embedded?.state === "starting") {
+        pill.className = "status-pill status-warn";
+        txt.textContent = `[内蔵] 起動中...`;
       } else {
         pill.className = "status-pill status-err";
-        txt.textContent = "irodori-cpu 未接続";
+        txt.textContent = `[${modeLabel}] ${state.settings?.backend_mode === "embedded" && !customUrl ? "停止中" : "未接続"}`;
       }
       return res;
     } catch (e) {
       pill.className = "status-pill status-err";
-      txt.textContent = "irodori-cpu 確認エラー";
+      txt.textContent = `[${modeLabel}] 確認エラー`;
       return { reachable: false, detail: e.message };
     }
   }
@@ -230,7 +250,7 @@
     if (status && status !== "all") params.set("status", status);
 
     const data = await api(`/admin/api/history?${params.toString()}`);
-    if (seq !== historySeq) return; // Ignore stale response
+    if (seq !== historySeq) return;
     state.jobs = data.items || [];
     $("history-count").textContent = `${data.total ?? state.jobs.length} 件`;
     renderHistory();
@@ -261,7 +281,6 @@
     `;
   }
 
-  // Reconcile job cards in-place so active <audio> playback in the browser is not interrupted by SSE updates.
   function renderHistory() {
     const root = $("history-list");
     if (!state.jobs.length) {
@@ -273,7 +292,6 @@
     root.querySelectorAll("article.job-card[data-id]").forEach((el) => {
       existingMap.set(el.dataset.id, el);
     });
-    // Remove empty placeholder if present
     if (existingMap.size === 0) {
       root.innerHTML = "";
     }
@@ -370,6 +388,425 @@
     searchTimer = setTimeout(loadHistory, 250);
   });
 
+  // --- Embedded Engine, Models, Voices & Logs ---
+  async function loadEmbeddedStatus() {
+    try {
+      const st = await api("/admin/api/embedded/status");
+      renderEmbeddedStatus(st);
+    } catch {}
+  }
+
+  function renderPullProgress(pull) {
+    const box = $("emb-pull-box");
+    if (!pull || (!pull.active && pull.phase !== "error")) {
+      box.classList.add("hidden");
+      return;
+    }
+    box.classList.remove("hidden");
+    const title = $("emb-pull-title");
+    const detail = $("emb-pull-detail");
+    const bar = $("emb-pull-bar");
+    const cancelBtn = $("btn-emb-cancel-pull");
+
+    if (pull.active) {
+      const phaseLabel = pull.phase === "verifying" ? "SHA-256 検証中..." : "ダウンロード中...";
+      title.textContent = `${pull.model} を${phaseLabel}`;
+      const speed = pull.speed_bytes_per_sec > 0 ? ` (${(pull.speed_bytes_per_sec / 1e6).toFixed(1)} MB/s)` : "";
+      detail.textContent = ` ${fmtBytes(pull.downloaded_bytes)} / ${fmtBytes(pull.total_bytes)} (${pull.percent.toFixed(1)}%)${speed}`;
+      bar.style.width = `${Math.min(100, Math.max(0, pull.percent)).toFixed(1)}%`;
+      cancelBtn.classList.remove("hidden");
+    } else if (pull.phase === "error") {
+      title.textContent = `${pull.model} の取得に失敗しました`;
+      detail.textContent = ` ${pull.error || ""}`;
+      bar.style.width = "0%";
+      cancelBtn.classList.add("hidden");
+    }
+  }
+
+  function syncVoiceDatalist(voices) {
+    const dl = $("voice-options-list");
+    if (!dl) return;
+    const opts = [`<option value="none"></option>`];
+    (voices || []).forEach((v) => {
+      opts.push(`<option value="${escapeHtml(v.name)}"></option>`);
+    });
+    dl.innerHTML = opts.join("");
+  }
+
+  function renderEmbeddedStatus(st) {
+    if (!st) return;
+    state.embedded = st;
+
+    const isExternal = state.settings?.backend_mode === "external";
+    $("emb-external-banner").classList.toggle("hidden", !isExternal);
+
+    const badge = $("emb-state-badge");
+    const stateMap = {
+      running: ["稼働中", "badge-ok"],
+      starting: ["起動中...", "badge-warn"],
+      stopped: ["停止中", "badge-muted"],
+      error: ["エラー", "badge-err"],
+    };
+    const [label, cls] = stateMap[st.state] || [st.state, "badge-muted"];
+    badge.className = `badge ${cls}`;
+    badge.textContent = label;
+
+    const verBadge = $("emb-version-badge");
+    if (st.binary_version) {
+      verBadge.textContent = st.binary_version;
+      verBadge.classList.remove("hidden");
+    } else if (!st.binary_embedded) {
+      verBadge.textContent = "バイナリ未同梱";
+      verBadge.className = "badge badge-err";
+      verBadge.classList.remove("hidden");
+    } else {
+      verBadge.classList.add("hidden");
+    }
+
+    const metaParts = [];
+    if (st.base_url) metaParts.push(`待受: <code>${escapeHtml(st.base_url)}</code>`);
+    if (st.active_options?.model && st.state === "running") {
+      metaParts.push(`読込中モデル: <code>${escapeHtml(st.active_options.model)}</code> (${escapeHtml(st.active_options.precision)} / ${escapeHtml(st.active_options.codec_decoder)})`);
+    }
+    metaParts.push(`モデル保存先: <code>${escapeHtml(st.models_dir)}</code>`);
+    $("emb-meta-info").innerHTML = metaParts.map((p) => `<span>${p}</span>`).join("");
+
+    const errBox = $("emb-error-box");
+    if (st.last_error) {
+      errBox.textContent = `エラー: ${st.last_error}`;
+      errBox.classList.remove("hidden");
+    } else {
+      errBox.classList.add("hidden");
+    }
+
+    $("btn-emb-start").disabled = st.state === "starting" || Boolean(st.pull?.active);
+    $("btn-emb-stop").disabled = st.state === "stopped";
+    $("emb-voice-busy-badge").classList.toggle("hidden", !st.voice_busy);
+    $("btn-voice-import").disabled = Boolean(st.voice_busy);
+    $("btn-voice-upload").disabled = Boolean(st.voice_busy);
+    $("btn-voice-generate").disabled = Boolean(st.voice_busy);
+
+    renderPullProgress(st.pull);
+    renderEmbeddedModels(st);
+    renderEmbeddedVoices(st.voices || []);
+    syncVoiceDatalist(st.voices || []);
+  }
+
+  function renderEmbeddedModels(st) {
+    const root = $("emb-models-list");
+    const activeModel = state.settings?.default_model || "irodori-tts-v5-mf";
+    const pulling = Boolean(st.pull?.active);
+
+    root.innerHTML = (st.models || []).map((m) => {
+      const isSelected = m.kind === "model" && activeModel === m.id;
+      const isRunningThis = st.state === "running" && st.active_options?.model === m.id;
+      const badges = [];
+      if (m.recommended) badges.push(`<span class="badge badge-info">推奨</span>`);
+      if (m.downloaded) {
+        badges.push(`<span class="badge badge-ok">取得済</span>`);
+      } else if (m.partial_bytes > 0) {
+        badges.push(`<span class="badge badge-warn">途中 (${fmtBytes(m.partial_bytes)})</span>`);
+      } else {
+        badges.push(`<span class="badge badge-muted">未取得</span>`);
+      }
+      if (isRunningThis) badges.push(`<span class="badge badge-ok">稼働中</span>`);
+
+      const actions = [];
+      if (!m.downloaded) {
+        if (m.kind === "model") {
+          actions.push(`<button class="btn btn-primary btn-sm" data-mact="pull-start" data-id="${escapeHtml(m.id)}" ${pulling ? "disabled" : ""}>取得して起動</button>`);
+        }
+        actions.push(`<button class="btn btn-secondary btn-sm" data-mact="pull" data-id="${escapeHtml(m.id)}" ${pulling ? "disabled" : ""}>取得 (${fmtBytes(m.size_bytes)})</button>`);
+      } else {
+        if (m.kind === "model") {
+          actions.push(`<button class="btn btn-primary btn-sm" data-mact="use" data-id="${escapeHtml(m.id)}">${isRunningThis ? "再起動" : "このモデルで起動"}</button>`);
+        }
+        actions.push(`<button class="btn btn-danger-outline btn-sm" data-mact="delete" data-id="${escapeHtml(m.id)}">削除</button>`);
+      }
+
+      return `
+        <div class="model-row ${isSelected ? "is-active" : ""}">
+          <div class="model-info">
+            <div class="model-title-row">
+              <strong>${escapeHtml(m.display_name)}</strong>
+              <code>${escapeHtml(m.id)}</code>
+              ${badges.join("")}
+            </div>
+            <div class="muted">${escapeHtml(m.description)}</div>
+          </div>
+          <div class="job-actions">${actions.join("")}</div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  function renderEmbeddedVoices(voices) {
+    const root = $("emb-voices-list");
+    const defaultVoice = state.settings?.default_voice || "none";
+    if (!voices.length) {
+      root.innerHTML = `<div class="muted">固定ボイスはまだ登録されていません。上のフォームから参照 WAV または自動生成で作成できます。</div>`;
+      return;
+    }
+    root.innerHTML = voices.map((v) => {
+      const isDefault = defaultVoice === v.name;
+      return `
+        <div class="key-row">
+          <div>
+            <div>
+              <strong>${escapeHtml(v.name)}</strong>
+              ${isDefault ? `<span class="badge badge-ok">デフォルト使用中</span>` : ""}
+            </div>
+            <div class="muted">
+              ファイル: <code>${escapeHtml(v.file_name)}</code> /
+              サイズ: ${escapeHtml(fmtBytes(v.size_bytes))} /
+              更新: ${escapeHtml(fmtTime(v.updated_at))}
+            </div>
+          </div>
+          <div class="job-actions">
+            ${!isDefault ? `<button class="btn btn-primary btn-sm" data-vact="use" data-name="${escapeHtml(v.name)}">デフォルトに設定</button>` : ""}
+            <button class="btn btn-danger-outline btn-sm" data-vact="delete" data-name="${escapeHtml(v.name)}">削除</button>
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  async function loadEmbeddedLogs() {
+    try {
+      const data = await api("/admin/api/embedded/logs");
+      state.logs = data.items || [];
+      renderEmbeddedLogs();
+    } catch {}
+  }
+
+  function renderEmbeddedLogs() {
+    const viewer = $("emb-log-viewer");
+    if (!state.logs.length) {
+      viewer.textContent = "(ログはまだありません)";
+      return;
+    }
+    viewer.textContent = state.logs.map((l) => `[${l.time}] [${l.source}] ${l.line}`).join("\n");
+    viewer.scrollTop = viewer.scrollHeight;
+  }
+
+  function appendEmbeddedLog(entry) {
+    if (!entry || !entry.line) return;
+    state.logs.push(entry);
+    if (state.logs.length > 400) state.logs.shift();
+    renderEmbeddedLogs();
+  }
+
+  $("btn-switch-embedded").addEventListener("click", async () => {
+    try {
+      const next = { ...(state.settings || {}), backend_mode: "embedded" };
+      state.settings = await api("/admin/api/settings", {
+        method: "PUT",
+        body: JSON.stringify(next),
+      });
+      applySettingsToForm(state.settings);
+      renderEmbeddedStatus(state.embedded);
+      checkIrodoriHealth();
+      showToast("内蔵エンジンモードに切り替えました");
+    } catch (err) {
+      showToast(`切替エラー: ${err.message}`);
+    }
+  });
+
+  $("btn-emb-start").addEventListener("click", async () => {
+    try {
+      showToast("内蔵エンジンを起動しています...");
+      const st = await api("/admin/api/embedded/start", { method: "POST", body: JSON.stringify({}) });
+      renderEmbeddedStatus(st);
+      checkIrodoriHealth();
+      showToast("内蔵エンジンが起動しました");
+    } catch (err) {
+      showToast(`起動失敗: ${err.message}`);
+      loadEmbeddedStatus();
+    }
+  });
+
+  $("btn-emb-stop").addEventListener("click", async () => {
+    try {
+      const st = await api("/admin/api/embedded/stop", { method: "POST" });
+      renderEmbeddedStatus(st);
+      checkIrodoriHealth();
+      showToast("内蔵エンジンを停止しました");
+    } catch (err) {
+      showToast(`停止エラー: ${err.message}`);
+    }
+  });
+
+  $("btn-emb-cancel-pull").addEventListener("click", async () => {
+    try {
+      await api("/admin/api/embedded/models/cancel", { method: "POST" });
+      showToast("ダウンロードをキャンセルしました");
+    } catch (err) {
+      showToast(`キャンセルエラー: ${err.message}`);
+    }
+  });
+
+  $("emb-models-list").addEventListener("click", async (e) => {
+    const btn = e.target.closest("button[data-mact]");
+    if (!btn) return;
+    const { mact, id } = btn.dataset;
+    try {
+      if (mact === "pull" || mact === "pull-start") {
+        if (mact === "pull-start") {
+          const next = { ...(state.settings || {}), backend_mode: "embedded", default_model: id };
+          state.settings = await api("/admin/api/settings", { method: "PUT", body: JSON.stringify(next) });
+          applySettingsToForm(state.settings);
+        }
+        const st = await api("/admin/api/embedded/models/pull", {
+          method: "POST",
+          body: JSON.stringify({ model: id, auto_start: mact === "pull-start" }),
+        });
+        renderEmbeddedStatus(st);
+        showToast(`${id} のダウンロードを開始しました`);
+      } else if (mact === "use") {
+        const next = { ...(state.settings || {}), backend_mode: "embedded", default_model: id };
+        state.settings = await api("/admin/api/settings", { method: "PUT", body: JSON.stringify(next) });
+        applySettingsToForm(state.settings);
+        showToast(`${id} で内蔵エンジンを起動しています...`);
+        const st = await api("/admin/api/embedded/start", {
+          method: "POST",
+          body: JSON.stringify({ model: id }),
+        });
+        renderEmbeddedStatus(st);
+        checkIrodoriHealth();
+        showToast(`${id} で起動しました`);
+      } else if (mact === "delete") {
+        if (!confirm(`モデル '${id}' をディスクから削除しますか？`)) return;
+        const st = await api(`/admin/api/embedded/models/${encodeURIComponent(id)}`, { method: "DELETE" });
+        renderEmbeddedStatus(st);
+        showToast(`モデル '${id}' を削除しました`);
+      }
+    } catch (err) {
+      showToast(`エラー: ${err.message}`);
+    }
+  });
+
+  $("voice-import-file").addEventListener("change", (e) => {
+    const file = e.target.files?.[0];
+    const nameInput = $("voice-import-name");
+    if (!file || nameInput.value.trim() !== "") return;
+    const base = file.name
+      .replace(/\.voice\.gguf$/i, "")
+      .replace(/\.gguf$/i, "")
+      .replace(/[^A-Za-z0-9_-]+/g, "_")
+      .replace(/^[^A-Za-z0-9]+/, "")
+      .slice(0, 48);
+    if (base && base.toLowerCase() !== "none") {
+      nameInput.value = base;
+    }
+  });
+
+  $("voice-import-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = $("voice-import-name").value.trim();
+    const fileInput = $("voice-import-file");
+    const setDefault = $("voice-import-default").checked;
+    if (!name || !fileInput.files.length) return;
+
+    const fd = new FormData();
+    fd.append("name", name);
+    fd.append("file", fileInput.files[0]);
+    if (setDefault) fd.append("set_default", "1");
+
+    try {
+      await api("/admin/api/embedded/voices/import", { method: "POST", body: fd });
+      $("voice-import-name").value = "";
+      fileInput.value = "";
+      if (setDefault) {
+        await loadSettings();
+      }
+      await loadEmbeddedStatus();
+      showToast(
+        setDefault
+          ? `GGUF ボイス '${name}' を登録し、デフォルト Voice に設定しました`
+          : `GGUF ボイス '${name}' を登録しました`
+      );
+    } catch (err) {
+      showToast(`登録失敗: ${err.message}`);
+    }
+  });
+
+  $("voice-upload-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = $("voice-upload-name").value.trim();
+    const fileInput = $("voice-upload-file");
+    if (!name || !fileInput.files.length) return;
+
+    const fd = new FormData();
+    fd.append("name", name);
+    fd.append("file", fileInput.files[0]);
+    if (state.settings?.default_model) fd.append("model", state.settings.default_model);
+
+    try {
+      showToast(`固定ボイス '${name}' を作成しています...`);
+      await api("/admin/api/embedded/voices/upload", { method: "POST", body: fd });
+      $("voice-upload-name").value = "";
+      fileInput.value = "";
+      showToast(`固定ボイス '${name}' を作成しました`);
+      loadEmbeddedStatus();
+    } catch (err) {
+      showToast(`作成失敗: ${err.message}`);
+    }
+  });
+
+  $("voice-generate-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = $("voice-gen-name").value.trim();
+    const caption = $("voice-gen-caption").value.trim();
+    if (!name) return;
+
+    try {
+      showToast(`サンプル音声から固定ボイス '${name}' を作成しています（数十秒かかります）...`);
+      await api("/admin/api/embedded/voices/generate", {
+        method: "POST",
+        body: JSON.stringify({
+          name,
+          model: state.settings?.default_model || "",
+          voice_caption: caption,
+        }),
+      });
+      $("voice-gen-name").value = "";
+      $("voice-gen-caption").value = "";
+      showToast(`固定ボイス '${name}' を作成しました`);
+      loadEmbeddedStatus();
+    } catch (err) {
+      showToast(`作成失敗: ${err.message}`);
+    }
+  });
+
+  $("emb-voices-list").addEventListener("click", async (e) => {
+    const btn = e.target.closest("button[data-vact]");
+    if (!btn) return;
+    const { vact, name } = btn.dataset;
+    try {
+      if (vact === "use") {
+        const next = { ...(state.settings || {}), default_voice: name };
+        state.settings = await api("/admin/api/settings", { method: "PUT", body: JSON.stringify(next) });
+        applySettingsToForm(state.settings);
+        renderEmbeddedVoices(state.embedded?.voices || []);
+        showToast(`デフォルト Voice を '${name}' に設定しました`);
+      } else if (vact === "delete") {
+        if (!confirm(`固定ボイス '${name}' を削除しますか？`)) return;
+        await api(`/admin/api/embedded/voices/${encodeURIComponent(name)}`, { method: "DELETE" });
+        showToast(`固定ボイス '${name}' を削除しました`);
+        loadEmbeddedStatus();
+      }
+    } catch (err) {
+      showToast(`エラー: ${err.message}`);
+    }
+  });
+
+  $("btn-emb-refresh-logs").addEventListener("click", loadEmbeddedLogs);
+  $("btn-emb-clear-logs").addEventListener("click", async () => {
+    await api("/admin/api/embedded/logs", { method: "DELETE" });
+    state.logs = [];
+    renderEmbeddedLogs();
+  });
+
   // --- API Keys ---
   async function loadKeys() {
     const data = await api("/admin/api/keys");
@@ -461,24 +898,58 @@
   });
 
   // --- Settings ---
-  async function loadSettings() {
-    const cfg = await api("/admin/api/settings");
-    state.settings = cfg;
+  function updateModeVisibility(mode) {
+    const isEmbedded = mode === "embedded";
+    $("settings-embedded-group").classList.toggle("hidden", !isEmbedded);
+    $("settings-external-group").classList.toggle("hidden", isEmbedded);
+    $("set-irodori-url").required = !isEmbedded;
+  }
+
+  function applySettingsToForm(cfg) {
+    if (!cfg) return;
+    const mode = cfg.backend_mode || "embedded";
+    document.querySelectorAll('input[name="backend_mode"]').forEach((r) => {
+      r.checked = r.value === mode;
+    });
+    updateModeVisibility(mode);
+
     $("set-irodori-url").value = cfg.irodori_base_url || "";
     $("set-default-model").value = cfg.default_model || "";
     $("set-default-voice").value = cfg.default_voice || "";
     $("set-max-history").value = String(cfg.max_history ?? 500);
+    $("set-emb-precision").value = cfg.embedded_precision || "int8";
+    $("set-emb-decoder").value = cfg.embedded_codec_decoder || "original";
+    $("set-emb-threads").value = String(cfg.embedded_threads ?? 0);
+    $("set-emb-autostart").checked = Boolean(cfg.embedded_auto_start ?? true);
+    $("set-emb-lowmem").checked = Boolean(cfg.embedded_low_memory);
     $("toggle-autoplay").checked = Boolean(cfg.auto_play);
+  }
+
+  document.querySelectorAll('input[name="backend_mode"]').forEach((r) => {
+    r.addEventListener("change", (e) => updateModeVisibility(e.target.value));
+  });
+
+  async function loadSettings() {
+    const cfg = await api("/admin/api/settings");
+    state.settings = cfg;
+    applySettingsToForm(cfg);
   }
 
   $("settings-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const selectedMode = document.querySelector('input[name="backend_mode"]:checked')?.value || "embedded";
     const next = {
       ...(state.settings || {}),
+      backend_mode: selectedMode,
       irodori_base_url: $("set-irodori-url").value.trim(),
       default_model: $("set-default-model").value.trim(),
       default_voice: $("set-default-voice").value.trim(),
       max_history: Number($("set-max-history").value) || 0,
+      embedded_precision: $("set-emb-precision").value,
+      embedded_codec_decoder: $("set-emb-decoder").value,
+      embedded_threads: Number($("set-emb-threads").value) || 0,
+      embedded_auto_start: $("set-emb-autostart").checked,
+      embedded_low_memory: $("set-emb-lowmem").checked,
       auto_play: $("toggle-autoplay").checked,
       muted: $("toggle-mute").checked,
       volume: Number($("range-volume").value) / 100,
@@ -491,6 +962,7 @@
       const msg = $("settings-saved-msg");
       msg.classList.remove("hidden");
       setTimeout(() => msg.classList.add("hidden"), 2000);
+      if (state.embedded) renderEmbeddedStatus(state.embedded);
       checkIrodoriHealth();
     } catch (err) {
       showToast(`保存エラー: ${err.message}`);
@@ -528,6 +1000,18 @@
         } else if (msg.type === "settings_updated") {
           state.settings = msg.payload;
           $("toggle-autoplay").checked = Boolean(msg.payload.auto_play);
+          if (state.embedded) renderEmbeddedStatus(state.embedded);
+        } else if (msg.type === "embedded_status") {
+          const prevState = state.embedded?.state;
+          renderEmbeddedStatus(msg.payload);
+          if (prevState !== msg.payload?.state) {
+            checkIrodoriHealth();
+          }
+        } else if (msg.type === "embedded_pull") {
+          if (state.embedded) state.embedded.pull = msg.payload;
+          renderPullProgress(msg.payload);
+        } else if (msg.type === "embedded_log") {
+          appendEmbeddedLog(msg.payload);
         }
       } catch {}
     };
@@ -539,7 +1023,7 @@
 
   // --- Boot ---
   async function init() {
-    await Promise.all([loadInfo(), loadSettings(), loadHistory()]);
+    await Promise.all([loadInfo(), loadSettings(), loadHistory(), loadEmbeddedStatus(), loadEmbeddedLogs()]);
     renderPlayer(await api("/admin/api/player"));
     checkIrodoriHealth();
     connectSSE();

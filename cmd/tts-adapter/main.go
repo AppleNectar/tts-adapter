@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"tts-adapter/internal/config"
+	"tts-adapter/internal/embedded"
 	"tts-adapter/internal/events"
 	"tts-adapter/internal/irodori"
 	"tts-adapter/internal/pipeline"
@@ -37,7 +38,12 @@ func main() {
 	broker := events.NewBroker()
 	ic := irodori.NewClient()
 
-	pm, err := pipeline.NewManager(st, ic, broker)
+	emb, err := embedded.NewManager(cfg.DataDir, broker)
+	if err != nil {
+		log.Fatalf("failed to init embedded engine manager: %v", err)
+	}
+
+	pm, err := pipeline.NewManager(st, ic, emb, broker)
 	if err != nil {
 		log.Fatalf("failed to init pipeline: %v", err)
 	}
@@ -47,9 +53,28 @@ func main() {
 
 	pm.Start(ctx)
 
-	srvs := server.New(cfg.PublicAddr, cfg.AdminAddr, st, ic, pm, broker)
+	srvs := server.New(cfg.PublicAddr, cfg.AdminAddr, st, ic, emb, pm, broker)
 	if err := srvs.Start(); err != nil {
 		log.Fatalf("failed to start servers: %v", err)
+	}
+
+	// Auto-start embedded engine in the background if configured and model is already cached locally.
+	if initSettings, err := st.GetSettings(); err == nil &&
+		initSettings.BackendMode == store.BackendModeEmbedded &&
+		initSettings.EmbeddedAutoStart &&
+		embedded.IsModelDownloaded(emb.ModelsDir(), initSettings.DefaultModel) {
+		go func(s store.Settings) {
+			opts := embedded.StartOptions{
+				Model:        s.DefaultModel,
+				Threads:      s.EmbeddedThreads,
+				Precision:    s.EmbeddedPrecision,
+				LowMemory:    s.EmbeddedLowMemory,
+				CodecDecoder: s.EmbeddedCodecDecoder,
+			}
+			if err := emb.Start(ctx, opts); err != nil {
+				log.Printf("[main] embedded auto-start failed: %v", err)
+			}
+		}(initSettings)
 	}
 
 	if cfg.OpenUI {
@@ -59,6 +84,7 @@ func main() {
 	shutdown := func() {
 		log.Printf("[main] shutting down...")
 		cancel()
+		emb.Shutdown()
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutCancel()
 		srvs.Shutdown(shutCtx)

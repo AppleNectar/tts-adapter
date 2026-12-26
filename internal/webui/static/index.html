@@ -14,9 +14,9 @@
       <span id="public-addr-badge" class="badge badge-muted">API: ...</span>
     </div>
     <div class="topbar-right">
-      <button id="irodori-status-btn" class="status-pill status-unknown" title="クリックで irodori-cpu の疎通を再確認">
+      <button id="irodori-status-btn" class="status-pill status-unknown" title="クリックで TTS バックエンドの疎通を再確認">
         <span class="dot"></span>
-        <span id="irodori-status-text">irodori-cpu 確認中...</span>
+        <span id="irodori-status-text">バックエンド確認中...</span>
       </button>
     </div>
   </header>
@@ -51,8 +51,9 @@
   <!-- ナビゲーションタブ -->
   <nav class="tabs">
     <button class="tab active" data-tab="history">履歴・再生</button>
+    <button class="tab" data-tab="embedded">内蔵エンジン・ボイス</button>
     <button class="tab" data-tab="keys">APIキー管理</button>
-    <button class="tab" data-tab="settings">設定・疎通確認</button>
+    <button class="tab" data-tab="settings">設定・接続</button>
   </nav>
 
   <main class="container">
@@ -83,7 +84,132 @@
       <div id="history-list" class="history-list"></div>
     </section>
 
-    <!-- タブ2: APIキー管理 -->
+    <!-- タブ2: 内蔵エンジン・ボイス -->
+    <section id="tab-embedded" class="tab-panel">
+      <div id="emb-external-banner" class="alert-box hidden">
+        <div class="alert-row">
+          <div>
+            <div class="alert-title">現在は「外部 TTS サーバー」モードです</div>
+            <div class="muted">内蔵エンジン（<code>irodori-cpu-windows</code>）を使うには「内蔵モード」に切り替えてください。</div>
+          </div>
+          <button type="button" id="btn-switch-embedded" class="btn btn-primary btn-sm">内蔵モードに切替</button>
+        </div>
+      </div>
+
+      <!-- エンジン状態＆操作 -->
+      <div class="card">
+        <div class="card-header-row">
+          <div class="card-title-group">
+            <h2>内蔵 TTS エンジン (irodori-cpu-windows)</h2>
+            <span id="emb-state-badge" class="badge badge-muted">停止中</span>
+            <span id="emb-version-badge" class="badge badge-muted hidden"></span>
+          </div>
+          <div class="job-actions">
+            <button type="button" id="btn-emb-start" class="btn btn-primary btn-sm">起動 / 再起動</button>
+            <button type="button" id="btn-emb-stop" class="btn btn-danger-outline btn-sm">停止</button>
+          </div>
+        </div>
+        <div id="emb-meta-info" class="emb-meta muted"></div>
+        <div id="emb-error-box" class="job-error hidden"></div>
+
+        <!-- ダウンロード進捗バー -->
+        <div id="emb-pull-box" class="pull-box hidden">
+          <div class="pull-header">
+            <div>
+              <strong id="emb-pull-title">モデルをダウンロード中...</strong>
+              <span id="emb-pull-detail" class="muted"></span>
+            </div>
+            <button type="button" id="btn-emb-cancel-pull" class="btn btn-danger-outline btn-sm">キャンセル</button>
+          </div>
+          <div class="progress-track">
+            <div id="emb-pull-bar" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- モデル管理 -->
+      <div class="card">
+        <h2>モデル管理（保存先: <code>data/models</code>）</h2>
+        <p class="muted">
+          モデルは初回のみ Hugging Face から取得します（SHA-256 検証・中断レジューム対応）。
+          Irodori-TTS モデルは MIT License ですが、<strong>本人の同意なく声をまねること・人を欺く音声の生成は禁止</strong>されています。
+        </p>
+        <div id="emb-models-list" class="models-list"></div>
+      </div>
+
+      <!-- 固定ボイス管理 -->
+      <div class="card">
+        <div class="card-header-row">
+          <h2>固定ボイス管理（長文読み上げ対応）</h2>
+          <span id="emb-voice-busy-badge" class="badge badge-warn hidden">ボイス作成中...</span>
+        </div>
+        <p class="muted">
+          複数文（長文）を読み上げるには固定ボイスの登録が必要です。既存の <code>.voice.gguf</code> を登録するか、参照 WAV／サンプル自動生成で作成すると、内蔵エンジン起動時に自動で <code>--add-voice</code> として読み込まれます。
+        </p>
+
+        <div class="grid-3 voice-forms-grid">
+          <form id="voice-import-form" class="subcard">
+            <h3>既存の .voice.gguf を登録</h3>
+            <label>
+              <span>ボイス名（半角英数字・<code>-</code>・<code>_</code>）</span>
+              <input type="text" id="voice-import-name" placeholder="例: myvoice" pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,47}" required />
+            </label>
+            <label>
+              <span>ボイスファイル（<code>.voice.gguf</code> / <code>.gguf</code>）</span>
+              <input type="file" id="voice-import-file" accept=".gguf" required />
+            </label>
+            <label class="toggle-inline">
+              <input type="checkbox" id="voice-import-default" checked />
+              <span>登録と同時にデフォルト Voice に設定する</span>
+            </label>
+            <button type="submit" id="btn-voice-import" class="btn btn-primary btn-sm">GGUF を登録</button>
+          </form>
+
+          <form id="voice-upload-form" class="subcard">
+            <h3>参照 WAV から作成</h3>
+            <label>
+              <span>ボイス名（半角英数字・<code>-</code>・<code>_</code>）</span>
+              <input type="text" id="voice-upload-name" placeholder="例: myvoice" pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,47}" required />
+            </label>
+            <label>
+              <span>参照音声（WAV 形式、最大 32 MB）</span>
+              <input type="file" id="voice-upload-file" accept=".wav,audio/wav" required />
+            </label>
+            <button type="submit" id="btn-voice-upload" class="btn btn-secondary btn-sm">WAV から作成</button>
+          </form>
+
+          <form id="voice-generate-form" class="subcard">
+            <h3>サンプルから自動作成（録音不要）</h3>
+            <label>
+              <span>ボイス名（半角英数字・<code>-</code>・<code>_</code>）</span>
+              <input type="text" id="voice-gen-name" placeholder="例: default_ja" pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,47}" required />
+            </label>
+            <label>
+              <span>声の特徴（任意・PDD / v5 モデル時のみ有効）</span>
+              <input type="text" id="voice-gen-caption" placeholder="例: 落ち着いた明るい女性の声（空欄でランダム）" />
+            </label>
+            <button type="submit" id="btn-voice-generate" class="btn btn-secondary btn-sm">サンプル自動作成</button>
+          </form>
+        </div>
+
+        <h3 class="section-subtitle">登録済みボイス一覧</h3>
+        <div id="emb-voices-list" class="keys-list"></div>
+      </div>
+
+      <!-- ログビューア -->
+      <div class="card">
+        <div class="card-header-row">
+          <h2>内蔵エンジン ログ</h2>
+          <div class="job-actions">
+            <button type="button" id="btn-emb-refresh-logs" class="btn btn-secondary btn-sm">再読込</button>
+            <button type="button" id="btn-emb-clear-logs" class="btn btn-danger-outline btn-sm">クリア</button>
+          </div>
+        </div>
+        <pre id="emb-log-viewer" class="log-viewer">(ログはまだありません)</pre>
+      </div>
+    </section>
+
+    <!-- タブ3: APIキー管理 -->
     <section id="tab-keys" class="tab-panel">
       <div class="card">
         <h2>新しいAPIキーを発行</h2>
@@ -112,28 +238,95 @@
       </div>
     </section>
 
-    <!-- タブ3: 設定・疎通確認 -->
+    <!-- タブ4: 設定・接続 -->
     <section id="tab-settings" class="tab-panel">
       <div class="card">
-        <h2>irodori-cpu 接続設定</h2>
+        <h2>TTS バックエンド設定</h2>
         <form id="settings-form" class="settings-form">
-          <label>
-            <span>irodori-cpu Base URL</span>
-            <div class="inline-form">
-              <input type="url" id="set-irodori-url" placeholder="http://127.0.0.1:8080" required />
-              <button type="button" id="btn-test-irodori" class="btn btn-secondary">疎通テスト</button>
+          <div class="mode-selector">
+            <label class="mode-option">
+              <input type="radio" name="backend_mode" value="embedded" checked />
+              <div>
+                <strong>内蔵エンジン（推奨・単体完結）</strong>
+                <div class="muted">同梱の <code>irodori-cpu-windows.exe</code> を裏で自動管理します</div>
+              </div>
+            </label>
+            <label class="mode-option">
+              <input type="radio" name="backend_mode" value="external" />
+              <div>
+                <strong>外部 TTS サーバー（OpenAI 互換 URL 指定）</strong>
+                <div class="muted">WSL2・別PC・任意の OpenAI 互換 <code>/v1/audio/speech</code> サーバーに接続します</div>
+              </div>
+            </label>
+          </div>
+
+          <div id="settings-external-group" class="settings-subgroup">
+            <label>
+              <span>外部 TTS サーバー Base URL</span>
+              <div class="inline-form">
+                <input type="url" id="set-irodori-url" placeholder="http://127.0.0.1:8080" required />
+                <button type="button" id="btn-test-irodori" class="btn btn-secondary">疎通テスト</button>
+              </div>
+            </label>
+            <div id="irodori-test-result" class="test-result hidden"></div>
+          </div>
+
+          <div id="settings-embedded-group" class="settings-subgroup">
+            <div class="grid-2">
+              <label>
+                <span>計算精度 (<code>--precision</code>)</span>
+                <select id="set-emb-precision">
+                  <option value="int8">int8（推奨・最速＆省メモリ）</option>
+                  <option value="bf16">bf16（バランス）</option>
+                  <option value="f32">f32（高精度・メモリ多）</option>
+                </select>
+              </label>
+              <label>
+                <span>音声デコーダ (<code>--codec-decoder</code>)</span>
+                <select id="set-emb-decoder">
+                  <option value="original">original（48kHz 高音質・既定）</option>
+                  <option value="fast-24k">fast-24k（24kHz 超高速・要追加DL 37MB）</option>
+                  <option value="w768-48k">w768-48k（48kHz 軽量・PDDモデル専用）</option>
+                  <option value="w384-48k">w384-48k（48kHz 最速・PDDモデル専用）</option>
+                </select>
+              </label>
             </div>
-          </label>
-          <div id="irodori-test-result" class="test-result hidden"></div>
+
+            <div class="grid-2">
+              <label>
+                <span>CPU スレッド数（0 で自動）</span>
+                <input type="number" id="set-emb-threads" min="0" max="64" value="0" />
+              </label>
+              <div class="checkbox-stack">
+                <label class="toggle-inline">
+                  <input type="checkbox" id="set-emb-autostart" checked />
+                  <span>アプリ起動時に自動で内蔵エンジンを起動する</span>
+                </label>
+                <label class="toggle-inline">
+                  <input type="checkbox" id="set-emb-lowmem" />
+                  <span>省メモリモード (<code>--low-memory</code> / 待機メモリ削減・生成は遅め)</span>
+                </label>
+              </div>
+            </div>
+          </div>
 
           <div class="grid-2">
             <label>
               <span>デフォルト Model</span>
-              <input type="text" id="set-default-model" placeholder="irodori-tts-v5-mf" required />
+              <input type="text" id="set-default-model" list="model-options-list" placeholder="irodori-tts-v5-mf" required />
+              <datalist id="model-options-list">
+                <option value="irodori-tts-v5-mf"></option>
+                <option value="irodori-tts-v5-pdd4"></option>
+                <option value="irodori-tts-v5-pdd2"></option>
+                <option value="irodori-tts-v5"></option>
+              </datalist>
             </label>
             <label>
-              <span>デフォルト Voice</span>
-              <input type="text" id="set-default-voice" placeholder="none" required />
+              <span>デフォルト Voice（長文には固定ボイス名を推奨）</span>
+              <input type="text" id="set-default-voice" list="voice-options-list" placeholder="none" required />
+              <datalist id="voice-options-list">
+                <option value="none"></option>
+              </datalist>
             </label>
           </div>
 

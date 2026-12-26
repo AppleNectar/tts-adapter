@@ -20,6 +20,14 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Fetch Embedded irodori-cpu-windows Binary
+        shell: pwsh
+        run: |
+          .\scripts\fetch-irodori.ps1
+          if (-not (Test-Path "internal\embedded\bin\irodori-cpu-windows.exe.gz")) {
+            throw "Embedded irodori-cpu-windows payload was not generated"
+          }
+
       - name: Vet and Test
         shell: pwsh
         env:
@@ -50,5 +58,6 @@ jobs:
           gh release create "${{ github.ref_name }}" `
             dist/tts-adapter-windows-amd64.exe `
             dist/SHA256SUMS.txt `
+            THIRD_PARTY_LICENSES/irodori-cpu-windows-LICENSE.txt `
             --title "${{ github.ref_name }}" `
             --generate-notes

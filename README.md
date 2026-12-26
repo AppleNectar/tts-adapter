@@ -1,12 +1,15 @@
 # TTS Adapter (Windows Single Binary)
 
-HTTPでテキストを受信し、別途稼働する **OpenAI 互換 TTS API サーバー**（`POST /v1/audio/speech` で WAV 音声を返すもの）で音声に変換し、生成された WAV を自動再生＆履歴管理する Windows 向けシングルバイナリアプリです。
+HTTPでテキストを受信し、音声合成（TTS）して PC スピーカーから自動再生＆履歴管理する Windows 向けシングルバイナリアプリです。
 
-バックエンドの初期値には [`irodori-cpu`](https://github.com/nyosegawa/irodori-cpu) を例として設定していますが、OpenAI 互換の `/v1/audio/speech`（WAV 出力対応）を提供する TTS サーバーであれば、管理画面から接続先 URL・モデル・Voice を変更することで広く利用できます。
+- **単体完結（内蔵エンジンモード・既定）**: Windows ネイティブ版 [`irodori-cpu-windows`](https://github.com/AppleNectar/irodori-cpu-windows) を `.exe` 内に同梱しており、**WSL2 や外部サーバーの準備なし**で動作します（モデル初回取得・起動停止・ログ表示・固定ボイス作成まで管理画面で完結）。
+- **外部サーバーモード（切替可能）**: 従来通り、任意の **OpenAI 互換 TTS API サーバー**（`POST /v1/audio/speech` で WAV を返すもの）を管理画面の「設定・接続」タブから指定して接続することもできます。
 
 ## 主な機能
+- **内蔵 TTS エンジン管理**: `irodori-cpu-windows.exe` を起動時に `data/bin/` へ自動展開し、`127.0.0.1` 空きポート＋セッション専用 APIキーで裏起動（Windows Job Object でアプリ終了時に確実に停止）。モデルは `data/models/` へ SHA-256 検証付きで自動取得・進捗表示
+- **固定ボイス管理 UI**: 既存の `.voice.gguf` ファイルのアップロード登録、参照 WAV ファイルからの変換、またはサンプル音声の自動生成に対応し、内蔵エンジン起動時に自動で `--add-voice` として渡して長文読み上げに即利用可能
 - **外部受信 HTTP API (`127.0.0.1:8090`)**: サーバー発行の APIキー（`Authorization: Bearer <key>` または `X-API-Key`）が必須。デフォルトはローカル待ち受け（Cloudflare Tunnel 等のリバースプロキシ経由での公開を推奨）
-- **管理コンソール (`127.0.0.1:8091`)**: バイナリ内蔵Web UI（履歴閲覧・検索・PC再再生・ブラウザ試聴・WAVダウンロード・削除・APIキー発行/失効・TTSバックエンド疎通確認）
+- **管理コンソール (`127.0.0.1:8091`)**: バイナリ内蔵Web UI（履歴閲覧・検索・PC再再生・ブラウザ試聴・WAVダウンロード・削除・APIキー発行/失効・内蔵エンジン管理・外部バックエンド疎通確認）
 - **自動再生パイプライン**: 合成キュー → WAV保存 → WASAPI直列再生キュー（音量・ミュート・一時停止・スキップ・全停止・自動再生ON/OFF）
 - **Windowsタスクトレイ常駐**: 単一 `.exe` で起動し、トレイメニューから管理画面オープン・自動再生切替・停止・終了を操作可能
 
@@ -27,60 +30,66 @@ flowchart LR
         AdminAPI <--> Storage
         AdminAPI <--> PlayQ
         AdminAPI <--> Auth
+        AdminAPI <--> EmbMgr["内蔵エンジン管理\n(展開 / モデルDL / ボイス)"]
         Tray["Windows タスクトレイ"] <--> PlayQ
         Tray -->|"管理画面を開く"| Browser
     end
 
-    SynthQ -->|"POST /v1/audio/speech"| TTS["OpenAI互換 TTS サーバー\n例: WSL2 上の irodori-cpu\n(127.0.0.1:8080)"]
+    EmbMgr -.->|"子プロセス管理 (Job Object)"| EmbTTS["内蔵 irodori-cpu-windows.exe\n(127.0.0.1:空きポート + Bearer)"]
+    SynthQ -->|"内蔵モード"| EmbTTS
+    SynthQ -->|"外部モード"| ExtTTS["任意の OpenAI互換 TTS サーバー\n(例: 別PC / WSL2 / 外部API)"]
 ```
 
-## TTS バックエンドの要件と構築例
+## TTS バックエンド（内蔵モード / 外部モード）
 
-### バックエンド要件
-- `POST <base_url>/v1/audio/speech` に以下の JSON を受け取り、**WAV 形式の音声バイナリ**を返すこと（現状、バックエンド側への認証ヘッダ付与は未対応のためローカル／プライベート環境での稼働を想定）：
+### 1. 内蔵エンジンモード（既定・WSL2 不要）
+1. `tts-adapter.exe --open` を起動して管理画面を開きます。
+2. **「内蔵エンジン・ボイス」**タブで推奨モデル（例: `irodori-tts-v5-mf`、約 1.65 GB）の **「取得して起動」** をクリックします（`data/models/` にダウンロード・SHA-256 検証され、そのまま起動します）。
+3. 長文（複数文）を読み上げる場合は、同タブの **「固定ボイス管理」** から手元の `.voice.gguf` をアップロード登録（または参照 WAV 変換／サンプル自動作成）すると、内蔵エンジン起動時に自動で `--add-voice` として渡されます。
+4. 次回起動時からは、モデルが取得済みであればアプリ起動と同時に内蔵エンジンが裏で自動起動します。
+
+### 2. 外部サーバーモード（任意の OpenAI 互換 TTS サーバー）
+管理画面の **「設定・接続」** タブで **「外部 TTS サーバー」** を選ぶと、従来通り任意のサーバー URL を指定できます（既存 `data/app.db` からのアップグレード時は自動で外部モードが引き継がれます）。
+
+- バックエンド要件: `POST <base_url>/v1/audio/speech` に以下の JSON を受け取り、**WAV 形式の音声バイナリ**を返すこと：
   ```json
   { "model": "...", "input": "...", "voice": "...", "response_format": "wav" }
   ```
 - 管理画面の疎通確認ボタンは `GET <base_url>/v1/models` へリクエストして応答を確認します。
 
-### バックエンド例：`irodori-cpu` を使う場合の注意点
-- **Windows 非対応のため WSL2 が必要**: `irodori-cpu` は Linux / macOS 向けであり Windows ネイティブ非対応のため、Windows 環境では **WSL2（Ubuntu 等）** 上にセットアップして稼働させます。WSL2 の localhost フォワーディング機能により、Windows 側の `tts-adapter.exe` からそのまま `http://127.0.0.1:8080` で接続できます。
-- **長いテキスト（複数文）は声のモデル固定が必要**: `irodori-cpu` で `voice: "none"` を指定するとリクエストごとにランダムな声質が選ばれるため、複数文に分割される長文を送るとチャンク間で声が変わるのを防ぐ仕様により **`HTTP 400` エラー**になります。長文を読み上げる場合は、参照音声から作成した `.voice.gguf` を `--add-voice` で登録して起動し、管理画面の「設定」タブで **デフォルト Voice** にその名前を指定してください。
-  ```bash
-  # WSL2 (Ubuntu) 側での起動例（固定ボイスを登録）
-  irodori-cpu serve irodori-tts-v5-mf --add-voice myvoice=/path/to/myvoice.voice.gguf
-  ```
-  ※ 参照音声ファイルが手元にない場合は、`irodori-cpu say` で短いサンプル WAV を生成してから `irodori-cpu voice sample.wav myvoice.voice.gguf` で固定ボイスを作成できます。
-
 ## 入手・ビルド方法
 
-[Releases](https://github.com/AppleNectar/tts-adapter/releases) からビルド済みの `tts-adapter-windows-amd64.exe` をダウンロードするか、Go 環境でソースからビルドします：
+[Releases](https://github.com/AppleNectar/tts-adapter/releases) からビルド済みの `tts-adapter-windows-amd64.exe`（`irodori-cpu-windows.exe` 同梱済み）をダウンロードするか、Go 環境でソースからビルドします：
 
 ```powershell
-# タスクトレイ常駐版（コンソールウィンドウ非表示）
+# 1. 同梱用の irodori-cpu-windows バイナリを取得・SHA-256検証・圧縮配置（初回または更新時）
+.\scripts\fetch-irodori.ps1
+
+# 2. タスクトレイ常駐版をビルド（コンソールウィンドウ非表示）
+$env:CGO_ENABLED="0"
 go build -trimpath -ldflags="-s -w -H windowsgui" -o tts-adapter.exe ./cmd/tts-adapter
 
 # デバッグ用（コンソールログ表示あり）
 go build -o tts-adapter.exe ./cmd/tts-adapter
 ```
 
+※ `scripts/fetch-irodori.ps1` を実行せずにビルドした場合でも、外部サーバーモード専用バイナリとしてコンパイル・動作します。
+
 ## 起動方法
 
-1. 別途 OpenAI 互換 TTS サーバーを起動しておきます（`irodori-cpu` を WSL2 で起動する例）:
-   ```powershell
-   wsl -d Ubuntu -- ~/.local/bin/irodori-cpu serve irodori-tts-v5-mf --add-voice myvoice=/path/to/myvoice.voice.gguf
-   ```
-2. `tts-adapter.exe` を起動します（初回は `--open` を付けると管理画面が自動で開きます）:
-   ```powershell
-   .\tts-adapter.exe --open
-   ```
-   オプション:
-   - `--public-addr 127.0.0.1:8090` : 外部受信APIのリッスンアドレス（LAN内から直接受ける場合のみ `0.0.0.0:8090` を指定）
-   - `--admin-addr 127.0.0.1:8091` : ローカル管理画面のリッスンアドレス
-   - `--data-dir ./data` : SQLite DBと音声ファイルの保存先
-   - `--no-tray` : タスクトレイなしで起動（ヘッドレス/CLI確認用）
-   - `--open` : 起動時にブラウザで管理画面を開く
-   - `--version` : バージョンを表示して終了
+`tts-adapter.exe` を起動します（初回は `--open` を付けると管理画面が自動で開きます）:
+
+```powershell
+.\tts-adapter.exe --open
+```
+
+オプション:
+- `--public-addr 127.0.0.1:8090` : 外部受信APIのリッスンアドレス（LAN内から直接受ける場合のみ `0.0.0.0:8090` を指定）
+- `--admin-addr 127.0.0.1:8091` : ローカル管理画面のリッスンアドレス
+- `--data-dir ./data` : SQLite DB・音声・内蔵バイナリ展開先・モデル・ボイス保存先
+- `--no-tray` : タスクトレイなしで起動（ヘッドレス/CLI確認用）
+- `--open` : 起動時にブラウザで管理画面を開く
+- `--version` : バージョンを表示して終了
 
 ## 外部 API 仕様
 
@@ -312,4 +321,6 @@ curl.exe -X POST https://tts.example.com/api/v1/speak `
 
 ## ライセンス
 
-[MIT License](LICENSE) © 2026 AppleNectar
+- 本リポジトリ: [MIT License](LICENSE) © 2026 AppleNectar
+- 同梱バイナリ [`irodori-cpu-windows`](https://github.com/AppleNectar/irodori-cpu-windows)（ベース: [`nyosegawa/irodori-cpu`](https://github.com/nyosegawa/irodori-cpu)）: [Apache License 2.0](THIRD_PARTY_LICENSES/irodori-cpu-windows-LICENSE.txt)
+- 音声合成モデル（Irodori-TTS v5 シリーズ / Semantic-DACVAE）: MIT License（本人の同意ない声の模倣やなりすまし等の倫理的利用制限あり。利用前に各モデルカードを確認してください）

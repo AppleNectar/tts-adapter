@@ -6,12 +6,14 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"tts-adapter/internal/embedded"
 	"tts-adapter/internal/events"
 	"tts-adapter/internal/irodori"
 	"tts-adapter/internal/pipeline"
@@ -84,13 +86,15 @@ func TestEndToEndAndSecurity(t *testing.T) {
 	defer mockIrodori.Close()
 
 	// 2. Initialize store, pipeline, and servers
-	st, err := store.Open(t.TempDir())
+	dataDir := t.TempDir()
+	st, err := store.Open(dataDir)
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
 	defer st.Close()
 
 	cfg := store.DefaultSettings()
+	cfg.BackendMode = store.BackendModeExternal
 	cfg.IrodoriBaseURL = mockIrodori.URL
 	cfg.AutoPlay = false // Disable actual WASAPI playback in unit test
 	if _, err := st.SaveSettings(cfg); err != nil {
@@ -99,7 +103,13 @@ func TestEndToEndAndSecurity(t *testing.T) {
 
 	broker := events.NewBroker()
 	ic := irodori.NewClient()
-	pm, err := pipeline.NewManager(st, ic, broker)
+	emb, err := embedded.NewManager(dataDir, broker)
+	if err != nil {
+		t.Fatalf("embedded.NewManager: %v", err)
+	}
+	defer emb.Shutdown()
+
+	pm, err := pipeline.NewManager(st, ic, emb, broker)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
@@ -108,7 +118,7 @@ func TestEndToEndAndSecurity(t *testing.T) {
 	defer cancel()
 	pm.Start(ctx)
 
-	srvs := New("127.0.0.1:0", "127.0.0.1:0", st, ic, pm, broker)
+	srvs := New("127.0.0.1:0", "127.0.0.1:0", st, ic, emb, pm, broker)
 	pubSrv := httptest.NewServer(srvs.publicHandler())
 	defer pubSrv.Close()
 	admSrv := httptest.NewServer(srvs.adminHandler())
@@ -326,5 +336,62 @@ func TestEndToEndAndSecurity(t *testing.T) {
 	resp2.Body.Close()
 	if resp2.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for revoked key, got %d", resp2.StatusCode)
+	}
+
+	// 15. Embedded Admin API status & validation checks
+	embResp := adminRequest(t, http.MethodGet, admSrv.URL+"/admin/api/embedded/status", nil)
+	var embStatus embedded.Status
+	if err := json.NewDecoder(embResp.Body).Decode(&embStatus); err != nil {
+		t.Fatalf("decode embedded status: %v", err)
+	}
+	embResp.Body.Close()
+	if embStatus.State != embedded.StateStopped || len(embStatus.Models) < 4 {
+		t.Fatalf("unexpected embedded status: %+v", embStatus)
+	}
+
+	// Starting embedded server with an undownloaded or invalid/flag-like model must return 400
+	for _, badModel := range []string{"irodori-tts-v5-mf", "--api-key-file=foo.gguf", "C:\\Windows\\evil.gguf", "fast-24k"} {
+		body, _ := json.Marshal(map[string]string{"model": badModel})
+		startResp := adminRequest(t, http.MethodPost, admSrv.URL+"/admin/api/embedded/start", bytes.NewReader(body))
+		startResp.Body.Close()
+		if startResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 when starting with model %q, got %d", badModel, startResp.StatusCode)
+		}
+	}
+
+	// Invalid voice name must be rejected
+	badVoiceResp := adminRequest(t, http.MethodPost, admSrv.URL+"/admin/api/embedded/voices/generate", bytes.NewBufferString(`{"name":"../evil"}`))
+	badVoiceResp.Body.Close()
+	if badVoiceResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid voice name, got %d", badVoiceResp.StatusCode)
+	}
+
+	// 16. Import .voice.gguf via multipart upload and set as default voice
+	var mpBuf bytes.Buffer
+	mpWriter := multipart.NewWriter(&mpBuf)
+	_ = mpWriter.WriteField("name", "imported_v1")
+	_ = mpWriter.WriteField("set_default", "1")
+	part, err := mpWriter.CreateFormFile("file", "imported_v1.voice.gguf")
+	if err != nil {
+		t.Fatalf("CreateFormFile: %v", err)
+	}
+	_, _ = part.Write(append([]byte("GGUF"), make([]byte, 32)...))
+	_ = mpWriter.Close()
+
+	impReq, _ := http.NewRequest(http.MethodPost, admSrv.URL+"/admin/api/embedded/voices/import", &mpBuf)
+	impReq.Header.Set("Content-Type", mpWriter.FormDataContentType())
+	impReq.Header.Set(adminRequestedWithHeader, adminRequestedWithValue)
+	impResp, err := http.DefaultClient.Do(impReq)
+	if err != nil {
+		t.Fatalf("import voice request: %v", err)
+	}
+	impResp.Body.Close()
+	if impResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for GGUF import, got %d", impResp.StatusCode)
+	}
+
+	updatedCfg, err := st.GetSettings()
+	if err != nil || updatedCfg.DefaultVoice != "imported_v1" {
+		t.Fatalf("expected default_voice=imported_v1 after import, got %+v (err=%v)", updatedCfg, err)
 	}
 }

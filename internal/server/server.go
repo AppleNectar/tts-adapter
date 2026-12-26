@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"time"
 
+	"tts-adapter/internal/embedded"
 	"tts-adapter/internal/events"
 	"tts-adapter/internal/irodori"
 	"tts-adapter/internal/pipeline"
@@ -21,6 +22,7 @@ type Servers struct {
 	adminAddr  string
 	store      *store.Store
 	irodori    *irodori.Client
+	embedded   *embedded.Manager
 	pipeline   *pipeline.Manager
 	broker     *events.Broker
 
@@ -28,12 +30,13 @@ type Servers struct {
 	adminSrv  *http.Server
 }
 
-func New(publicAddr, adminAddr string, st *store.Store, ic *irodori.Client, pm *pipeline.Manager, broker *events.Broker) *Servers {
+func New(publicAddr, adminAddr string, st *store.Store, ic *irodori.Client, emb *embedded.Manager, pm *pipeline.Manager, broker *events.Broker) *Servers {
 	s := &Servers{
 		publicAddr: publicAddr,
 		adminAddr:  adminAddr,
 		store:      st,
 		irodori:    ic,
+		embedded:   emb,
 		pipeline:   pm,
 		broker:     broker,
 	}
@@ -49,7 +52,7 @@ func New(publicAddr, adminAddr string, st *store.Store, ic *irodori.Client, pm *
 		Addr:              adminAddr,
 		Handler:           s.adminHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       15 * time.Second,
+		ReadTimeout:       60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 	return s

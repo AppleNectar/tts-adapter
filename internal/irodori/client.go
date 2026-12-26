@@ -86,6 +86,11 @@ func modelsEndpoint(baseURL string) string {
 
 // Synthesize calls irodori-cpu's OpenAI-compatible /v1/audio/speech endpoint and returns raw WAV bytes.
 func (c *Client) Synthesize(ctx context.Context, baseURL string, req SpeechRequest) ([]byte, error) {
+	return c.SynthesizeWithKey(ctx, baseURL, "", req)
+}
+
+// SynthesizeWithKey calls /v1/audio/speech with an optional Bearer API key.
+func (c *Client) SynthesizeWithKey(ctx context.Context, baseURL, apiKey string, req SpeechRequest) ([]byte, error) {
 	if err := ValidateBaseURL(baseURL); err != nil {
 		return nil, err
 	}
@@ -103,6 +108,9 @@ func (c *Client) Synthesize(ctx context.Context, baseURL string, req SpeechReque
 		return nil, fmt.Errorf("build request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if strings.TrimSpace(apiKey) != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(apiKey))
+	}
 
 	resp, err := c.synthHTTP.Do(httpReq)
 	if err != nil {
@@ -131,6 +139,11 @@ func (c *Client) Synthesize(ctx context.Context, baseURL string, req SpeechReque
 
 // CheckHealth probes irodori-cpu for connectivity and optionally extracts available models.
 func (c *Client) CheckHealth(ctx context.Context, baseURL string) HealthResult {
+	return c.CheckHealthWithKey(ctx, baseURL, "")
+}
+
+// CheckHealthWithKey probes /v1/models with an optional Bearer API key.
+func (c *Client) CheckHealthWithKey(ctx context.Context, baseURL, apiKey string) HealthResult {
 	start := time.Now()
 	res := HealthResult{
 		BaseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
@@ -147,6 +160,9 @@ func (c *Client) CheckHealth(ctx context.Context, baseURL string) HealthResult {
 		res.Detail = fmt.Sprintf("invalid url: %v", err)
 		res.LatencyMs = time.Since(start).Milliseconds()
 		return res
+	}
+	if strings.TrimSpace(apiKey) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(apiKey))
 	}
 
 	resp, err := c.healthHTTP.Do(req)

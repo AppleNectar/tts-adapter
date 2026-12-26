@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"tts-adapter/internal/embedded"
 	"tts-adapter/internal/irodori"
 	"tts-adapter/internal/pipeline"
 	"tts-adapter/internal/store"
@@ -53,6 +55,21 @@ func (s *Servers) adminHandler() http.Handler {
 	mux.HandleFunc("GET /admin/api/settings", s.handleAdminGetSettings)
 	mux.HandleFunc("PUT /admin/api/settings", s.handleAdminUpdateSettings)
 	mux.HandleFunc("GET /admin/api/irodori/health", s.handleAdminIrodoriHealth)
+
+	// Embedded engine, models, voices, and logs
+	mux.HandleFunc("GET /admin/api/embedded/status", s.handleEmbeddedStatus)
+	mux.HandleFunc("POST /admin/api/embedded/start", s.handleEmbeddedStart)
+	mux.HandleFunc("POST /admin/api/embedded/stop", s.handleEmbeddedStop)
+	mux.HandleFunc("POST /admin/api/embedded/models/pull", s.handleEmbeddedPullModel)
+	mux.HandleFunc("POST /admin/api/embedded/models/cancel", s.handleEmbeddedCancelPull)
+	mux.HandleFunc("DELETE /admin/api/embedded/models/{id}", s.handleEmbeddedDeleteModel)
+	mux.HandleFunc("GET /admin/api/embedded/logs", s.handleEmbeddedLogs)
+	mux.HandleFunc("DELETE /admin/api/embedded/logs", s.handleEmbeddedClearLogs)
+	mux.HandleFunc("GET /admin/api/embedded/voices", s.handleEmbeddedListVoices)
+	mux.HandleFunc("POST /admin/api/embedded/voices/import", s.handleEmbeddedImportVoice)
+	mux.HandleFunc("POST /admin/api/embedded/voices/upload", s.handleEmbeddedUploadVoice)
+	mux.HandleFunc("POST /admin/api/embedded/voices/generate", s.handleEmbeddedGenerateVoice)
+	mux.HandleFunc("DELETE /admin/api/embedded/voices/{name}", s.handleEmbeddedDeleteVoice)
 
 	// SSE stream
 	mux.HandleFunc("GET /admin/api/events", s.handleAdminEvents)
@@ -408,6 +425,8 @@ func (s *Servers) handleAdminGetSettings(w http.ResponseWriter, _ *http.Request)
 
 func (s *Servers) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	prevCfg, _ := s.store.GetSettings()
+
 	var body store.Settings
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
@@ -427,19 +446,77 @@ func (s *Servers) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reque
 	s.pipeline.Player().SetVolume(saved.Volume)
 	s.pipeline.Player().SetMuted(saved.Muted)
 	s.broker.Publish("settings_updated", saved)
+
+	// Sync embedded engine lifecycle when switching modes or updating embedded runtime options.
+	if s.embedded != nil {
+		if prevCfg.BackendMode == store.BackendModeEmbedded && saved.BackendMode == store.BackendModeExternal {
+			go func() {
+				_ = s.embedded.Stop()
+			}()
+		} else if saved.BackendMode == store.BackendModeEmbedded {
+			st := s.embedded.Status()
+			optsChanged := prevCfg.DefaultModel != saved.DefaultModel ||
+				prevCfg.EmbeddedThreads != saved.EmbeddedThreads ||
+				prevCfg.EmbeddedPrecision != saved.EmbeddedPrecision ||
+				prevCfg.EmbeddedLowMemory != saved.EmbeddedLowMemory ||
+				prevCfg.EmbeddedCodecDecoder != saved.EmbeddedCodecDecoder
+			if st.State == embedded.StateRunning && optsChanged && embedded.IsModelDownloaded(s.embedded.ModelsDir(), saved.DefaultModel) {
+				go func(cfg store.Settings) {
+					_ = s.embedded.Start(context.Background(), embeddedStartOptsFromSettings(cfg))
+				}(saved)
+			}
+		}
+	}
+
 	writeJSON(w, http.StatusOK, saved)
 }
 
 func (s *Servers) handleAdminIrodoriHealth(w http.ResponseWriter, r *http.Request) {
 	baseURL := strings.TrimSpace(r.URL.Query().Get("base_url"))
-	if baseURL == "" {
-		cfg, _ := s.store.GetSettings()
-		baseURL = cfg.IrodoriBaseURL
-	} else if err := irodori.ValidateBaseURL(baseURL); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if baseURL != "" {
+		if err := irodori.ValidateBaseURL(baseURL); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		res := s.irodori.CheckHealth(r.Context(), baseURL)
+		writeJSON(w, http.StatusOK, res)
 		return
 	}
-	res := s.irodori.CheckHealth(r.Context(), baseURL)
+
+	cfg, _ := s.store.GetSettings()
+	if cfg.BackendMode == store.BackendModeEmbedded {
+		if s.embedded == nil {
+			writeJSON(w, http.StatusOK, irodori.HealthResult{
+				Reachable: false,
+				Detail:    "内蔵エンジンが初期化されていません",
+			})
+			return
+		}
+		if embURL, embKey, ok := s.embedded.Endpoint(); ok {
+			res := s.irodori.CheckHealthWithKey(r.Context(), embURL, embKey)
+			writeJSON(w, http.StatusOK, res)
+			return
+		}
+		st := s.embedded.Status()
+		detail := "内蔵エンジンは停止中です"
+		switch st.State {
+		case embedded.StateStarting:
+			detail = "内蔵エンジンを起動中（モデル読込中）..."
+		case embedded.StateError:
+			if st.LastError != "" {
+				detail = st.LastError
+			} else {
+				detail = "内蔵エンジンでエラーが発生しました"
+			}
+		}
+		writeJSON(w, http.StatusOK, irodori.HealthResult{
+			Reachable: false,
+			Detail:    detail,
+		})
+		return
+	}
+
+	res := s.irodori.CheckHealth(r.Context(), cfg.IrodoriBaseURL)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -462,13 +539,22 @@ func (s *Servers) handleAdminEvents(w http.ResponseWriter, r *http.Request) {
 	ch, unsub := s.broker.Subscribe()
 	defer unsub()
 
-	// Send initial player state
+	// Send initial player state and embedded engine status
 	if initData, err := json.Marshal(map[string]any{
 		"type":    "player_state",
 		"payload": s.pipeline.Player().State(),
 	}); err == nil {
 		fmt.Fprintf(w, "data: %s\n\n", initData)
 		flusher.Flush()
+	}
+	if s.embedded != nil {
+		if embData, err := json.Marshal(map[string]any{
+			"type":    "embedded_status",
+			"payload": s.embedded.Status(),
+		}); err == nil {
+			fmt.Fprintf(w, "data: %s\n\n", embData)
+			flusher.Flush()
+		}
 	}
 
 	ticker := time.NewTicker(25 * time.Second)
