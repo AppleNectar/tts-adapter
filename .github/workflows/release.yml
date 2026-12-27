@@ -54,7 +54,11 @@ jobs:
           $ver = "${{ github.ref_name }}"
           go build -trimpath -ldflags="-s -w -H windowsgui -X main.version=$ver" -o "$stageRoot/tts-adapter.exe" ./cmd/tts-adapter
 
+          .\scripts\collect-go-licenses.ps1 -OutPath "$stageRoot/THIRD_PARTY_LICENSES/GO_DEPENDENCIES.txt"
+
           Copy-Item -Path "LICENSE" -Destination "$stageRoot/LICENSE"
+          Copy-Item -Path "README.md" -Destination "$stageRoot/README.md"
+          Copy-Item -Path "THIRD_PARTY_LICENSES/README.md" -Destination "$stageRoot/THIRD_PARTY_LICENSES/README.md"
           Copy-Item -Path "THIRD_PARTY_LICENSES/irodori-cpu-windows-LICENSE.txt" -Destination "$stageRoot/THIRD_PARTY_LICENSES/irodori-cpu-windows-LICENSE.txt"
           Copy-Item -Path "docs/getting-started.md" -Destination "$stageRoot/docs/getting-started.md"
           Copy-Item -Path "docs/ngrok-guide.md" -Destination "$stageRoot/docs/ngrok-guide.md"

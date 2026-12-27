@@ -362,4 +362,5 @@ echo '{"text":"Cloudflare Tunnel 経由の E2E 暗号化テストです。"}' | 
 
 - 本リポジトリ: [MIT License](LICENSE) © 2026 AppleNectar
 - 同梱バイナリ [`irodori-cpu-windows`](https://github.com/AppleNectar/irodori-cpu-windows)（ベース: [`nyosegawa/irodori-cpu`](https://github.com/nyosegawa/irodori-cpu)）: [Apache License 2.0](THIRD_PARTY_LICENSES/irodori-cpu-windows-LICENSE.txt)
+- 静的リンク済み Go 標準ライブラリ・サードパーティ依存モジュール: [THIRD_PARTY_LICENSES/GO_DEPENDENCIES.txt](THIRD_PARTY_LICENSES/GO_DEPENDENCIES.txt)（概要: [THIRD_PARTY_LICENSES/README.md](THIRD_PARTY_LICENSES/README.md)）
 - 音声合成モデル（Irodori-TTS v5 シリーズ / Semantic-DACVAE）: MIT License（本人の同意ない声の模倣やなりすまし等の倫理的利用制限あり。利用前に各モデルカードを確認してください）
