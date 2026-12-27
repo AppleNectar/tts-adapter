@@ -43,19 +43,25 @@ func toPublicJob(j *store.Job) publicJobView {
 }
 
 func (s *Servers) publicHandler() http.Handler {
+	return s.publicHandlerWithVia("local")
+}
+
+func (s *Servers) publicHandlerWithVia(via string) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/v1/health", s.handlePublicHealth)
+	mux.HandleFunc("GET /api/v1/health", s.requireRateLimit(s.requireAPIKey(s.handlePublicHealth)))
 	mux.HandleFunc("POST /api/v1/speak", s.requireRateLimit(s.requireAPIKey(s.handlePublicSpeak)))
 	mux.HandleFunc("GET /api/v1/jobs/{id}", s.requireRateLimit(s.requireAPIKey(s.handlePublicGetJob)))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	base := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		mux.ServeHTTP(w, r)
 	})
+	return s.wrapAccessLog(via, base)
 }
 
 func (s *Servers) requireRateLimit(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.pubLimiter != nil && !s.pubLimiter.Allow() {
+			setAccessLogReason(r, "rate limit exceeded")
 			w.Header().Set("Retry-After", "1")
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{
 				"error": "rate limit exceeded",
@@ -72,6 +78,7 @@ func (s *Servers) requireAPIKey(next authedHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		rawKey := extractAPIKey(r)
 		if rawKey == "" {
+			setAccessLogReason(r, "missing API key")
 			writeJSON(w, http.StatusUnauthorized, map[string]string{
 				"error": "missing API key (use Authorization: Bearer <key> or X-API-Key header)",
 			})
@@ -79,11 +86,13 @@ func (s *Servers) requireAPIKey(next authedHandler) http.HandlerFunc {
 		}
 		key, err := s.store.ValidateAPIKey(rawKey)
 		if err != nil {
+			setAccessLogReason(r, "invalid or revoked API key")
 			writeJSON(w, http.StatusUnauthorized, map[string]string{
 				"error": "invalid or revoked API key",
 			})
 			return
 		}
+		setAccessLogAuthKey(r, key.Name, key.KeyPrefix)
 		next(w, r, key)
 	}
 }
@@ -100,8 +109,8 @@ func extractAPIKey(r *http.Request) string {
 	return ""
 }
 
-// handlePublicHealth returns minimal liveness status without exposing internal topology or errors.
-func (s *Servers) handlePublicHealth(w http.ResponseWriter, _ *http.Request) {
+// handlePublicHealth returns minimal liveness status to authenticated callers without exposing internal topology or errors.
+func (s *Servers) handlePublicHealth(w http.ResponseWriter, _ *http.Request, _ *store.APIKey) {
 	writeJSON(w, http.StatusOK, map[string]string{
 		"status": "ok",
 	})
@@ -115,25 +124,30 @@ func (s *Servers) handlePublicSpeak(w http.ResponseWriter, r *http.Request, key 
 	if err := dec.Decode(&env); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
+			setAccessLogReason(r, "request body too large")
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
 			return
 		}
+		setAccessLogReason(r, "invalid JSON body")
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		setAccessLogReason(r, "trailing JSON data")
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unexpected trailing data in JSON body"})
 		return
 	}
 
 	// Reject plaintext payloads explicitly.
 	if env.Version == 0 && env.Ciphertext == "" {
+		setAccessLogReason(r, "plaintext request rejected")
 		writeJSON(w, http.StatusBadRequest, map[string]string{
 			"error": "encrypted E2EE envelope is required (plaintext requests are not allowed)",
 		})
 		return
 	}
 	if err := e2ee.ValidateEnvelopeHeader(env); err != nil {
+		setAccessLogReason(r, "invalid E2EE envelope")
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -141,6 +155,7 @@ func (s *Servers) handlePublicSpeak(w http.ResponseWriter, r *http.Request, key 
 	privKey, err := s.store.GetE2EEPrivateKey(env.KeyID)
 	if err != nil {
 		if errors.Is(err, store.ErrE2EEKeyNotFound) || errors.Is(err, store.ErrE2EEKeyRevoked) {
+			setAccessLogReason(r, "unknown or revoked E2EE key")
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown or revoked encryption key"})
 			return
 		}
@@ -154,10 +169,13 @@ func (s *Servers) handlePublicSpeak(w http.ResponseWriter, r *http.Request, key 
 	if err != nil {
 		switch {
 		case errors.Is(err, e2ee.ErrTimestampSkew):
+			setAccessLogReason(r, "timestamp out of window")
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "message timestamp out of allowed window"})
 		case errors.Is(err, e2ee.ErrInvalidMessageID):
+			setAccessLogReason(r, "invalid msg_id")
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid msg_id in decrypted payload"})
 		default:
+			setAccessLogReason(r, "E2EE decryption failed")
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "decryption failed"})
 		}
 		return
@@ -169,6 +187,7 @@ func (s *Servers) handlePublicSpeak(w http.ResponseWriter, r *http.Request, key 
 		return
 	}
 	if !fresh {
+		setAccessLogReason(r, "replayed message id")
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "replayed message id"})
 		return
 	}

@@ -141,15 +141,14 @@ func TestEndToEndAndSecurity(t *testing.T) {
 	admSrv := httptest.NewServer(srvs.adminHandler())
 	defer admSrv.Close()
 
-	// 3. Public health returns minimal JSON (no internal base_url leak)
+	// 3. Public health requires API key authentication (unauthenticated callers must get 401)
 	hResp, err := http.Get(pubSrv.URL + "/api/v1/health")
 	if err != nil {
-		t.Fatalf("public health: %v", err)
+		t.Fatalf("public health unauth: %v", err)
 	}
-	hBody, _ := io.ReadAll(hResp.Body)
 	hResp.Body.Close()
-	if hResp.StatusCode != http.StatusOK || strings.Contains(string(hBody), mockIrodori.URL) {
-		t.Fatalf("unexpected public health response: status=%d body=%s", hResp.StatusCode, string(hBody))
+	if hResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated public health, got %d", hResp.StatusCode)
 	}
 
 	// 4. Admin API CSRF & DNS Rebinding protection
@@ -229,6 +228,19 @@ func TestEndToEndAndSecurity(t *testing.T) {
 	resp.Body.Close()
 	if keyA.PlainKey == "" {
 		t.Fatalf("expected non-empty plain_key")
+	}
+
+	// Authenticated /api/v1/health returns 200 minimal JSON (no internal base_url leak)
+	authHealthReq, _ := http.NewRequest(http.MethodGet, pubSrv.URL+"/api/v1/health", nil)
+	authHealthReq.Header.Set("X-API-Key", keyA.PlainKey)
+	authHealthResp, err := http.DefaultClient.Do(authHealthReq)
+	if err != nil {
+		t.Fatalf("authenticated public health: %v", err)
+	}
+	authHealthBody, _ := io.ReadAll(authHealthResp.Body)
+	authHealthResp.Body.Close()
+	if authHealthResp.StatusCode != http.StatusOK || strings.Contains(string(authHealthBody), mockIrodori.URL) {
+		t.Fatalf("unexpected authenticated public health response: status=%d body=%s", authHealthResp.StatusCode, string(authHealthBody))
 	}
 
 	resp = adminRequest(t, http.MethodPost, admSrv.URL+"/admin/api/keys", bytes.NewBufferString(`{"name":"client-b"}`))
@@ -624,4 +636,371 @@ func TestNodeJSEncryptInterop(t *testing.T) {
 		t.Fatalf("decrypted payload mismatch: %+v", payload)
 	}
 	fmt.Printf("Node.js -> Go E2EE interop verified (kid=%s)\n", kp.KeyID)
+}
+
+func TestRelayAdminAPIAndSecurity(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	broker := events.NewBroker()
+	srvs := New("127.0.0.1:0", "127.0.0.1:0", st, irodori.NewClient(), nil, nil, broker)
+	admSrv := httptest.NewServer(srvs.adminHandler())
+	defer admSrv.Close()
+	defer srvs.Shutdown(context.Background())
+
+	// 1. Default GET /admin/api/relay
+	resp, err := http.Get(admSrv.URL + "/admin/api/relay")
+	if err != nil {
+		t.Fatalf("get relay: %v", err)
+	}
+	var stInit struct {
+		Enabled  bool   `json:"enabled"`
+		State    string `json:"state"`
+		HasToken bool   `json:"has_token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&stInit)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || stInit.Enabled || stInit.HasToken || stInit.State != "disabled" {
+		t.Fatalf("unexpected initial relay status: code=%d %+v", resp.StatusCode, stInit)
+	}
+
+	// 2. CSRF protection on generate-token (missing X-Requested-With -> 403)
+	csrfResp, err := http.Post(admSrv.URL+"/admin/api/relay/generate-token", "application/json", nil)
+	if err != nil {
+		t.Fatalf("csrf req: %v", err)
+	}
+	csrfResp.Body.Close()
+	if csrfResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 without CSRF header, got %d", csrfResp.StatusCode)
+	}
+
+	// 3. Valid token generation
+	genResp := adminRequest(t, http.MethodPost, admSrv.URL+"/admin/api/relay/generate-token", nil)
+	var genBody struct {
+		RelayToken string `json:"relay_token"`
+	}
+	_ = json.NewDecoder(genResp.Body).Decode(&genBody)
+	genResp.Body.Close()
+	if genResp.StatusCode != http.StatusOK || !strings.HasPrefix(genBody.RelayToken, "ttsr_") || len(genBody.RelayToken) < 32 {
+		t.Fatalf("unexpected generated token: code=%d %q", genResp.StatusCode, genBody.RelayToken)
+	}
+
+	// 4. Reject SSRF / unsafe URLs
+	badURLs := []string{
+		"http://relay.example.workers.dev",
+		"https://127.0.0.1:8090",
+		"https://169.254.169.254",
+		"https://localhost",
+		"https://user:pass@relay.example.workers.dev",
+		"https://relay.example.workers.dev/admin",
+	}
+	for _, u := range badURLs {
+		body, _ := json.Marshal(map[string]any{
+			"enabled":     false,
+			"relay_url":   u,
+			"relay_token": genBody.RelayToken,
+		})
+		r := adminRequest(t, http.MethodPut, admSrv.URL+"/admin/api/relay", bytes.NewReader(body))
+		r.Body.Close()
+		if r.StatusCode != http.StatusBadRequest {
+			t.Errorf("expected 400 for unsafe relay URL %q, got %d", u, r.StatusCode)
+		}
+	}
+
+	// 5. Reject weak token and enabled without token
+	weakBody := `{"enabled":false,"relay_url":"https://relay.example.workers.dev","relay_token":"too-short"}`
+	rWeak := adminRequest(t, http.MethodPut, admSrv.URL+"/admin/api/relay", strings.NewReader(weakBody))
+	rWeak.Body.Close()
+	if rWeak.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for weak token, got %d", rWeak.StatusCode)
+	}
+
+	noTokBody := `{"enabled":true,"relay_url":"https://relay.example.workers.dev"}`
+	rNoTok := adminRequest(t, http.MethodPut, admSrv.URL+"/admin/api/relay", strings.NewReader(noTokBody))
+	rNoTok.Body.Close()
+	if rNoTok.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for enabled without token, got %d", rNoTok.StatusCode)
+	}
+
+	// 6. Save valid config (disabled so it doesn't dial external network during unit test) and verify token is never leaked in GET
+	okPayload, _ := json.Marshal(map[string]any{
+		"enabled":     false,
+		"relay_url":   "https://tts-relay.example.workers.dev/",
+		"relay_token": genBody.RelayToken,
+	})
+	rSave := adminRequest(t, http.MethodPut, admSrv.URL+"/admin/api/relay", bytes.NewReader(okPayload))
+	saveRaw, _ := io.ReadAll(rSave.Body)
+	rSave.Body.Close()
+	if rSave.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 saving relay config, got %d: %s", rSave.StatusCode, string(saveRaw))
+	}
+	if strings.Contains(string(saveRaw), genBody.RelayToken) {
+		t.Fatalf("PUT /admin/api/relay must never echo plaintext relay token")
+	}
+
+	rGet, err := http.Get(admSrv.URL + "/admin/api/relay")
+	if err != nil {
+		t.Fatalf("get relay after save: %v", err)
+	}
+	getRaw, _ := io.ReadAll(rGet.Body)
+	rGet.Body.Close()
+	if strings.Contains(string(getRaw), genBody.RelayToken) {
+		t.Fatalf("GET /admin/api/relay must never leak plaintext relay token")
+	}
+	if !strings.Contains(string(getRaw), `"has_token":true`) || !strings.Contains(string(getRaw), `"relay_url":"https://tts-relay.example.workers.dev"`) {
+		t.Fatalf("unexpected GET /admin/api/relay body: %s", string(getRaw))
+	}
+
+	// 7. Disconnect preserves URL & token; clear_token removes token
+	rDisc := adminRequest(t, http.MethodPost, admSrv.URL+"/admin/api/relay/disconnect", nil)
+	discRaw, _ := io.ReadAll(rDisc.Body)
+	rDisc.Body.Close()
+	if rDisc.StatusCode != http.StatusOK || !strings.Contains(string(discRaw), `"has_token":true`) {
+		t.Fatalf("disconnect should preserve token: code=%d body=%s", rDisc.StatusCode, string(discRaw))
+	}
+
+	rClear := adminRequest(t, http.MethodPut, admSrv.URL+"/admin/api/relay", strings.NewReader(`{"enabled":false,"relay_url":"https://tts-relay.example.workers.dev","clear_token":true}`))
+	clearRaw, _ := io.ReadAll(rClear.Body)
+	rClear.Body.Close()
+	if rClear.StatusCode != http.StatusOK || !strings.Contains(string(clearRaw), `"has_token":false`) {
+		t.Fatalf("clear_token failed: code=%d body=%s", rClear.StatusCode, string(clearRaw))
+	}
+}
+
+func TestNgrokAdminAPIAndSecurity(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	broker := events.NewBroker()
+	srvs := New("127.0.0.1:0", "127.0.0.1:0", st, irodori.NewClient(), nil, nil, broker)
+	admSrv := httptest.NewServer(srvs.adminHandler())
+	defer admSrv.Close()
+	defer srvs.Shutdown(context.Background())
+
+	// 1. Default GET /admin/api/ngrok
+	resp, err := http.Get(admSrv.URL + "/admin/api/ngrok")
+	if err != nil {
+		t.Fatalf("get ngrok: %v", err)
+	}
+	var stInit struct {
+		Enabled  bool   `json:"enabled"`
+		State    string `json:"state"`
+		HasToken bool   `json:"has_token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&stInit)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || stInit.Enabled || stInit.HasToken || stInit.State != "disabled" {
+		t.Fatalf("unexpected initial ngrok status: code=%d %+v", resp.StatusCode, stInit)
+	}
+
+	// 2. CSRF protection on PUT /admin/api/ngrok
+	reqNoCSRF, _ := http.NewRequest(http.MethodPut, admSrv.URL+"/admin/api/ngrok", strings.NewReader(`{"enabled":false}`))
+	reqNoCSRF.Header.Set("Content-Type", "application/json")
+	csrfResp, err := http.DefaultClient.Do(reqNoCSRF)
+	if err != nil {
+		t.Fatalf("csrf req: %v", err)
+	}
+	csrfResp.Body.Close()
+	if csrfResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 without CSRF header, got %d", csrfResp.StatusCode)
+	}
+
+	// 3. Reject invalid domains & weak/missing token
+	tok := "2test_ngrok_authtoken_0123456789abcdef"
+	for _, badDomain := range []string{"http://foo.ngrok-free.app", "127.0.0.1", "localhost", "foo.ngrok-free.app/admin"} {
+		body, _ := json.Marshal(map[string]any{
+			"enabled":   false,
+			"domain":    badDomain,
+			"authtoken": tok,
+		})
+		r := adminRequest(t, http.MethodPut, admSrv.URL+"/admin/api/ngrok", bytes.NewReader(body))
+		r.Body.Close()
+		if r.StatusCode != http.StatusBadRequest {
+			t.Errorf("expected 400 for invalid ngrok domain %q, got %d", badDomain, r.StatusCode)
+		}
+	}
+
+	rNoTok := adminRequest(t, http.MethodPut, admSrv.URL+"/admin/api/ngrok", strings.NewReader(`{"enabled":true,"domain":"demo.ngrok-free.app"}`))
+	rNoTok.Body.Close()
+	if rNoTok.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for enabled ngrok without token, got %d", rNoTok.StatusCode)
+	}
+
+	// 4. Save valid config (disabled so no live network call), verify domain normalization and no token leakage
+	okPayload, _ := json.Marshal(map[string]any{
+		"enabled":   false,
+		"domain":    "https://Demo-Host.ngrok-free.app/",
+		"authtoken": tok,
+	})
+	rSave := adminRequest(t, http.MethodPut, admSrv.URL+"/admin/api/ngrok", bytes.NewReader(okPayload))
+	saveRaw, _ := io.ReadAll(rSave.Body)
+	rSave.Body.Close()
+	if rSave.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 saving ngrok config, got %d: %s", rSave.StatusCode, string(saveRaw))
+	}
+	if strings.Contains(string(saveRaw), tok) {
+		t.Fatalf("PUT /admin/api/ngrok must never echo plaintext authtoken")
+	}
+	if !strings.Contains(string(saveRaw), `"domain":"demo-host.ngrok-free.app"`) || !strings.Contains(string(saveRaw), `"has_token":true`) {
+		t.Fatalf("unexpected PUT /admin/api/ngrok response: %s", string(saveRaw))
+	}
+
+	// 5. GET never leaks plaintext token; disconnect preserves token; clear_token removes it
+	rGet, err := http.Get(admSrv.URL + "/admin/api/ngrok")
+	if err != nil {
+		t.Fatalf("get ngrok after save: %v", err)
+	}
+	getRaw, _ := io.ReadAll(rGet.Body)
+	rGet.Body.Close()
+	if strings.Contains(string(getRaw), tok) {
+		t.Fatalf("GET /admin/api/ngrok must never leak plaintext authtoken")
+	}
+
+	rDisc := adminRequest(t, http.MethodPost, admSrv.URL+"/admin/api/ngrok/disconnect", nil)
+	discRaw, _ := io.ReadAll(rDisc.Body)
+	rDisc.Body.Close()
+	if rDisc.StatusCode != http.StatusOK || !strings.Contains(string(discRaw), `"has_token":true`) {
+		t.Fatalf("disconnect should preserve token: code=%d body=%s", rDisc.StatusCode, string(discRaw))
+	}
+
+	rClear := adminRequest(t, http.MethodPut, admSrv.URL+"/admin/api/ngrok", strings.NewReader(`{"enabled":false,"domain":"demo-host.ngrok-free.app","clear_token":true}`))
+	clearRaw, _ := io.ReadAll(rClear.Body)
+	rClear.Body.Close()
+	if rClear.StatusCode != http.StatusOK || !strings.Contains(string(clearRaw), `"has_token":false`) {
+		t.Fatalf("clear_token failed: code=%d body=%s", rClear.StatusCode, string(clearRaw))
+	}
+}
+
+func TestAccessLogsAPIAndSanitization(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	key, err := st.CreateAPIKey("muse-client")
+	if err != nil {
+		t.Fatalf("create key: %v", err)
+	}
+
+	broker := events.NewBroker()
+	srvs := New("127.0.0.1:0", "127.0.0.1:0", st, irodori.NewClient(), nil, nil, broker)
+	pubSrv := httptest.NewServer(srvs.publicHandlerWithVia("ngrok"))
+	defer pubSrv.Close()
+	admSrv := httptest.NewServer(srvs.adminHandler())
+	defer admSrv.Close()
+	defer srvs.Shutdown(context.Background())
+
+	// 1. Suspicious unauthenticated access with invalid secret key
+	badKey := "ttsa_super_secret_leaked_attempt_123456"
+	req1, _ := http.NewRequest(http.MethodGet, pubSrv.URL+"/api/v1/health", nil)
+	req1.Header.Set("X-API-Key", badKey)
+	req1.Header.Set("X-Forwarded-For", "203.0.113.10, 10.0.0.1")
+	req1.Header.Set("User-Agent", "EvilScanner/1.0")
+	r1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatalf("req1: %v", err)
+	}
+	r1.Body.Close()
+
+	// 2. Suspicious 404 probe (query parameters must not be logged)
+	req2, _ := http.NewRequest(http.MethodGet, pubSrv.URL+"/.env?secret=must_not_log", nil)
+	r2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("req2: %v", err)
+	}
+	r2.Body.Close()
+
+	// 3. Valid authenticated health check
+	req3, _ := http.NewRequest(http.MethodGet, pubSrv.URL+"/api/v1/health", nil)
+	req3.Header.Set("X-API-Key", key.PlainKey)
+	r3, err := http.DefaultClient.Do(req3)
+	if err != nil {
+		t.Fatalf("req3: %v", err)
+	}
+	r3.Body.Close()
+
+	// Verify GET /admin/api/access-logs
+	logResp, err := http.Get(admSrv.URL + "/admin/api/access-logs")
+	if err != nil {
+		t.Fatalf("get access logs: %v", err)
+	}
+	rawBody, _ := io.ReadAll(logResp.Body)
+	logResp.Body.Close()
+	if logResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for access logs, got %d", logResp.StatusCode)
+	}
+
+	// Plaintext API keys and query secrets must never appear in access logs
+	bodyStr := string(rawBody)
+	if strings.Contains(bodyStr, key.PlainKey) || strings.Contains(bodyStr, badKey) || strings.Contains(bodyStr, "must_not_log") {
+		t.Fatalf("sensitive data leaked into access logs: %s", bodyStr)
+	}
+
+	var parsed struct {
+		Items   []AccessLogEntry `json:"items"`
+		Summary AccessLogSummary `json:"summary"`
+	}
+	if err := json.Unmarshal(rawBody, &parsed); err != nil {
+		t.Fatalf("unmarshal access logs: %v", err)
+	}
+	if parsed.Summary.Total != 3 || parsed.Summary.OK != 1 || parsed.Summary.Suspicious != 2 || parsed.Summary.Unauthorized != 1 || parsed.Summary.NotFound != 1 {
+		t.Fatalf("unexpected summary: %+v", parsed.Summary)
+	}
+	if len(parsed.Items) != 3 || parsed.Items[0].Status != http.StatusOK || parsed.Items[0].Via != "ngrok" {
+		t.Fatalf("unexpected newest log entry: %+v", parsed.Items)
+	}
+	if !strings.Contains(parsed.Items[0].AuthKey, "muse-client") {
+		t.Fatalf("expected auth_key name in OK log, got %q", parsed.Items[0].AuthKey)
+	}
+	if parsed.Items[2].ClientIP != "203.0.113.10" || parsed.Items[2].Reason != "invalid or revoked API key" {
+		t.Fatalf("unexpected 401 log entry: %+v", parsed.Items[2])
+	}
+
+	// Verify suspicious filter
+	susResp, err := http.Get(admSrv.URL + "/admin/api/access-logs?filter=suspicious")
+	if err != nil {
+		t.Fatalf("get suspicious logs: %v", err)
+	}
+	var susParsed struct {
+		Items []AccessLogEntry `json:"items"`
+	}
+	_ = json.NewDecoder(susResp.Body).Decode(&susParsed)
+	susResp.Body.Close()
+	if len(susParsed.Items) != 2 {
+		t.Fatalf("expected 2 suspicious logs, got %d", len(susParsed.Items))
+	}
+
+	// Verify DELETE requires CSRF header and clears logs
+	delNoCSRF, _ := http.NewRequest(http.MethodDelete, admSrv.URL+"/admin/api/access-logs", nil)
+	delNoCSRFResp, err := http.DefaultClient.Do(delNoCSRF)
+	if err != nil {
+		t.Fatalf("delete without csrf: %v", err)
+	}
+	delNoCSRFResp.Body.Close()
+	if delNoCSRFResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 without CSRF header, got %d", delNoCSRFResp.StatusCode)
+	}
+
+	delResp := adminRequest(t, http.MethodDelete, admSrv.URL+"/admin/api/access-logs", nil)
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 clearing access logs, got %d", delResp.StatusCode)
+	}
+
+	afterResp, _ := http.Get(admSrv.URL + "/admin/api/access-logs")
+	var afterParsed struct {
+		Items []AccessLogEntry `json:"items"`
+	}
+	_ = json.NewDecoder(afterResp.Body).Decode(&afterParsed)
+	afterResp.Body.Close()
+	if len(afterParsed.Items) != 0 {
+		t.Fatalf("expected 0 logs after clear, got %d", len(afterParsed.Items))
+	}
 }

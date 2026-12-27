@@ -1,0 +1,22 @@
+{
+  "name": "tts-adapter-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "E2EE pass-through WebSocket relay for tts-adapter on Cloudflare Workers (Free Plan compatible)",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test test/relay.test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "RELAY_TOKEN": {
+        "description": "Shared secret token for tts-adapter outbound WebSocket connection (minimum 16 chars; generate in tts-adapter Admin UI -> Settings -> Relay)."
+      }
+    }
+  }
+}

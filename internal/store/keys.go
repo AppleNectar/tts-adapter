@@ -167,3 +167,25 @@ func (s *Store) DeleteAPIKey(id string) error {
 	}
 	return nil
 }
+
+// ListActiveAPIKeyHashes returns the SHA-256 hex hashes of all non-revoked API keys (up to 256).
+// Plaintext keys are never stored or returned.
+func (s *Store) ListActiveAPIKeyHashes() ([]string, error) {
+	rows, err := s.db.Query(
+		`SELECT key_hash FROM api_keys WHERE revoked_at IS NULL ORDER BY created_at DESC LIMIT 256`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list active api key hashes: %w", err)
+	}
+	defer rows.Close()
+
+	hashes := make([]string, 0)
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			return nil, err
+		}
+		hashes = append(hashes, h)
+	}
+	return hashes, rows.Err()
+}

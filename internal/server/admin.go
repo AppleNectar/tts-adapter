@@ -64,6 +64,17 @@ func (s *Servers) adminHandler() http.Handler {
 	mux.HandleFunc("PUT /admin/api/settings", s.handleAdminUpdateSettings)
 	mux.HandleFunc("GET /admin/api/irodori/health", s.handleAdminIrodoriHealth)
 
+	// Embedded ngrok tunnel (standard external access)
+	mux.HandleFunc("GET /admin/api/ngrok", s.handleAdminGetNgrok)
+	mux.HandleFunc("PUT /admin/api/ngrok", s.handleAdminUpdateNgrok)
+	mux.HandleFunc("POST /admin/api/ngrok/disconnect", s.handleAdminDisconnectNgrok)
+
+	// Outbound Relay (Cloudflare Workers - advanced self-hosted)
+	mux.HandleFunc("GET /admin/api/relay", s.handleAdminGetRelay)
+	mux.HandleFunc("PUT /admin/api/relay", s.handleAdminUpdateRelay)
+	mux.HandleFunc("POST /admin/api/relay/disconnect", s.handleAdminDisconnectRelay)
+	mux.HandleFunc("POST /admin/api/relay/generate-token", s.handleAdminGenerateRelayToken)
+
 	// Embedded engine, models, voices, and logs
 	mux.HandleFunc("GET /admin/api/embedded/status", s.handleEmbeddedStatus)
 	mux.HandleFunc("POST /admin/api/embedded/start", s.handleEmbeddedStart)
@@ -78,6 +89,10 @@ func (s *Servers) adminHandler() http.Handler {
 	mux.HandleFunc("POST /admin/api/embedded/voices/upload", s.handleEmbeddedUploadVoice)
 	mux.HandleFunc("POST /admin/api/embedded/voices/generate", s.handleEmbeddedGenerateVoice)
 	mux.HandleFunc("DELETE /admin/api/embedded/voices/{name}", s.handleEmbeddedDeleteVoice)
+
+	// Access Logs (external public API traffic monitoring)
+	mux.HandleFunc("GET /admin/api/access-logs", s.handleAdminListAccessLogs)
+	mux.HandleFunc("DELETE /admin/api/access-logs", s.handleAdminClearAccessLogs)
 
 	// SSE stream
 	mux.HandleFunc("GET /admin/api/events", s.handleAdminEvents)
@@ -400,6 +415,9 @@ func (s *Servers) handleAdminCreateKey(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	if s.relay != nil {
+		s.relay.NotifyAPIKeysChanged()
+	}
 	writeJSON(w, http.StatusCreated, created)
 }
 
@@ -413,6 +431,9 @@ func (s *Servers) handleAdminRevokeKey(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	if s.relay != nil {
+		s.relay.NotifyAPIKeysChanged()
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"revoked": id})
 }
 
@@ -425,6 +446,9 @@ func (s *Servers) handleAdminDeleteKey(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
+	}
+	if s.relay != nil {
+		s.relay.NotifyAPIKeysChanged()
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }
@@ -594,6 +618,21 @@ func (s *Servers) handleAdminIrodoriHealth(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *Servers) handleAdminListAccessLogs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	items, summary := s.accessLogs.List(q.Get("filter"), q.Get("via"), q.Get("q"))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":   items,
+		"summary": summary,
+		"max":     maxAccessLogEntries,
+	})
+}
+
+func (s *Servers) handleAdminClearAccessLogs(w http.ResponseWriter, _ *http.Request) {
+	s.accessLogs.Clear()
+	writeJSON(w, http.StatusOK, map[string]bool{"cleared": true})
+}
+
 func (s *Servers) handleAdminEvents(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -627,6 +666,24 @@ func (s *Servers) handleAdminEvents(w http.ResponseWriter, r *http.Request) {
 			"payload": s.embedded.Status(),
 		}); err == nil {
 			fmt.Fprintf(w, "data: %s\n\n", embData)
+			flusher.Flush()
+		}
+	}
+	if s.ngrok != nil {
+		if ngrokData, err := json.Marshal(map[string]any{
+			"type":    "ngrok_status",
+			"payload": s.ngrok.Status(),
+		}); err == nil {
+			fmt.Fprintf(w, "data: %s\n\n", ngrokData)
+			flusher.Flush()
+		}
+	}
+	if s.relay != nil {
+		if relayData, err := json.Marshal(map[string]any{
+			"type":    "relay_status",
+			"payload": s.relay.Status(),
+		}); err == nil {
+			fmt.Fprintf(w, "data: %s\n\n", relayData)
 			flusher.Flush()
 		}
 	}

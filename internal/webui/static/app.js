@@ -4,6 +4,8 @@
     player: null,
     settings: null,
     embedded: null,
+    ngrok: null,
+    relay: null,
     e2eeKeys: [],
     logs: [],
     jobs: [],
@@ -89,10 +91,17 @@
         loadE2EEKeys();
         loadKeys();
       }
-      if (btn.dataset.tab === "settings") loadSettings();
+      if (btn.dataset.tab === "settings") {
+        loadSettings();
+        loadNgrokStatus();
+        loadRelayStatus();
+      }
       if (btn.dataset.tab === "embedded") {
         loadEmbeddedStatus();
         loadEmbeddedLogs();
+      }
+      if (btn.dataset.tab === "access") {
+        loadAccessLogs();
       }
     });
   });
@@ -137,6 +146,13 @@
   }
 
   $("irodori-status-btn").addEventListener("click", () => checkIrodoriHealth());
+
+  $("relay-status-btn").addEventListener("click", () => {
+    const settingsTab = document.querySelector('.tab[data-tab="settings"]');
+    if (settingsTab) settingsTab.click();
+    const card = $("relay-card");
+    if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
 
   // --- Player UI ---
   function currentMasterVolume() {
@@ -918,6 +934,7 @@ process.stdout.write(JSON.stringify({
       activeBox.classList.add("hidden");
       noActiveWarn.classList.remove("hidden");
     }
+    refreshAgentPromptPreviews();
 
     const root = $("e2ee-keys-list");
     if (!items.length) {
@@ -1077,13 +1094,21 @@ process.stdout.write(JSON.stringify({
       const displayHost = addr.startsWith("0.0.0.0:") || addr.startsWith("[::]:")
         ? `127.0.0.1:${addr.split(":").pop()}`
         : addr;
+      const targetBase =
+        (state.ngrok && state.ngrok.public_url)
+          ? state.ngrok.public_url.replace(/\/+$/, "")
+          : (state.ngrok && state.ngrok.domain)
+            ? `https://${state.ngrok.domain}`
+            : (state.relay && state.relay.relay_url)
+              ? state.relay.relay_url.replace(/\/+$/, "")
+              : `http://${displayHost}`;
       const active = getActiveE2EEKey();
       const kidVal = active ? active.kid : "<kid>";
       const pubVal = active ? active.public_key : "<public_key>";
       $("created-key-curl").textContent =
 `echo '{"text":"こんにちは、テストです。"}' | \\
   node scripts/e2ee-encrypt.mjs --kid ${kidVal} --pub ${pubVal} | \\
-  curl -X POST http://${displayHost}/api/v1/speak \\
+  curl -X POST ${targetBase}/api/v1/speak \\
     -H "X-API-Key: ${created.plain_key}" \\
     -H "Content-Type: application/json" \\
     --data-binary @-`;
@@ -1118,6 +1143,458 @@ process.stdout.write(JSON.stringify({
         showToast("APIキーを削除しました");
       }
       loadKeys();
+    } catch (err) {
+      showToast(`エラー: ${err.message}`);
+    }
+  });
+
+  // --- Agent Setup Prompt Builder (never embeds API keys) ---
+  function buildAgentSetupPrompt(host, endpoint, opts = {}) {
+    const active = getActiveE2EEKey();
+    const kid = active ? active.kid : "<管理画面のE2E鍵ID(kid)を設定してください>";
+    const pub = active ? active.public_key : "<管理画面のE2E公開鍵(public_key)を設定してください>";
+    const nodeHelper = buildNodeEncryptHelper(kid, pub).trim();
+    const origin = endpoint.replace(/\/api\/v1\/speak$/, "");
+    const healthEndpoint = `${origin}/api/v1/health`;
+    const isNgrok = Boolean(opts.isNgrok);
+    const isEphemeralNgrok = Boolean(opts.isEphemeralNgrok);
+
+    const extraHeadersLine = isNgrok
+      ? `\n- 追加ヘッダ（ngrok の警告画面回避用）: \`ngrok-skip-browser-warning: true\``
+      : "";
+    const ephemeralNote = isEphemeralNgrok
+      ? `\n- ※ 現在 ngrok の固定ドメインが未設定のため、PC 側アプリを再起動すると接続先ホスト名が変わる場合があります。ホスト名が変わった際は、アプリの管理画面から新しいセットアップ指示文を再コピーしてこの設定（コネクター登録・APIキー入力）をやり直すようユーザーへ案内してください（可能であれば管理画面で ngrok の無料固定ドメインを設定しておくと再設定が不要になります）。`
+      : `\n- ※ 接続先ホスト名や E2E 公開鍵を変更した場合は、アプリの管理画面から新しいセットアップ指示文を再コピーしてこの設定をやり直してください。`;
+
+    return `自宅 PC の音声読み上げアプリ「tts-adapter」と連携する設定を行ってください。
+
+## 1. セキュリティ要件（必ず守ってください）
+- **APIキー（\`X-API-Key\`）はチャット欄に直接入力させないでください。**
+- あなたが利用できる**シークレット管理機能・カスタムコネクターの認証設定・マスク付き入力フォームなど、チャット履歴やログに平文が露出しない安全な入力・保管方法**を使って、ユーザーへ APIキーの登録を求めてください。
+- 登録された APIキーをスクリプト・プロンプト・記憶・ログへ平文で書き出したり表示したりしないでください。
+- 発話リクエスト（\`POST /api/v1/speak\`）は必ず下記の E2E 暗号化を行ってから送信してください（平文 JSON はサーバー側で拒否されます）。
+- 読み上げテキストはコマンドライン引数ではなく、必ず標準入力（stdin）経由で暗号化スクリプトへ渡してください。
+- 下記の \`KID\` と \`PUBLIC_KEY\` はコード内に固定し、環境変数による暗黙上書きは行わないでください。
+
+## 2. 接続先情報
+- 接続先ホスト名: \`${host}\`
+- 送信先エンドポイント: \`POST ${endpoint}\`
+- 死活確認エンドポイント（切り分け用）: \`GET ${healthEndpoint}\`（**\`X-API-Key\` 認証必須**・正常時 \`200 OK\` \`{"status":"ok"}\`）
+- 認証ヘッダ（固定）: \`X-API-Key: <シークレット管理で登録したAPIキー>\`
+- Content-Type: \`application/json\`${extraHeadersLine}
+- 成功レスポンス（\`/api/v1/speak\`）: \`202 Accepted\`（例: \`{"job_id":"...","status":"queued"}\`）${ephemeralNote}
+
+## 3. E2E 暗号化設定（公開情報）
+- プロトコルバージョン: \`1\`
+- アルゴリズム: \`X25519-HKDF-SHA256-AES-256-GCM\`
+- 鍵 ID (\`kid\`): \`${kid}\`
+- 公開鍵 (\`public_key\`): \`${pub}\`
+
+### Node.js 暗号化ヘルパー（ファイル名: \`encrypt.mjs\`・外部依存ゼロ・stdin JSON → stdout 暗号文 JSON）
+\`import\` とトップレベル \`await\` を使用するため、必ず拡張子 \`.mjs\` のファイル（**\`encrypt.mjs\`**）として保存してください。  
+\`{"text":"読み上げたい文章"}\` を stdin で渡して生成された JSON を \`POST ${endpoint}\` のリクエストボディとして送信してください。
+
+\`\`\`javascript
+${nodeHelper}
+\`\`\`
+
+## 4. 進め方
+1. まず、上記ホスト（\`${host}\`）向けの接続設定（カスタムコネクター等）と、\`X-API-Key\` ヘッダ用の安全なシークレット入力手段を用意し、チャットへ直接貼らずに APIキーを登録できるようユーザーへ案内してください。
+2. ユーザーが安全な方法で APIキーを登録したら、必要なら \`GET ${healthEndpoint}\`（\`X-API-Key\` 付き）で疎通と認証を確認したうえで、\`encrypt.mjs\` を使った送信処理を組み込み、短いテスト文（例:「音声連携の設定が完了しました。」）を 1 回送信して \`202 Accepted\` が返ることを確認してください。
+3. テスト送信が成功したら、普段どのタイミングで読み上げるかユーザーへ希望を確認して運用ルールを決めてください（例:「『読み上げて』と指示されたときだけ」「返答を毎回読み上げる」「特定の合図やコマンドで ON/OFF を切り替える」など）。`;
+  }
+
+  function currentNgrokPromptOpts() {
+    return {
+      isNgrok: true,
+      isEphemeralNgrok: !(state.ngrok && state.ngrok.domain),
+    };
+  }
+
+  function refreshAgentPromptPreviews() {
+    const ngHost = $("ngrok-muse-host")?.textContent?.trim();
+    const ngEndpoint = $("ngrok-muse-endpoint")?.textContent?.trim();
+    if (ngHost && ngEndpoint && $("ngrok-agent-prompt-preview")) {
+      $("ngrok-agent-prompt-preview").textContent = buildAgentSetupPrompt(ngHost, ngEndpoint, currentNgrokPromptOpts());
+    }
+    const cfHost = $("relay-muse-host")?.textContent?.trim();
+    const cfEndpoint = $("relay-muse-endpoint")?.textContent?.trim();
+    if (cfHost && cfEndpoint && $("relay-agent-prompt-preview")) {
+      $("relay-agent-prompt-preview").textContent = buildAgentSetupPrompt(cfHost, cfEndpoint, { isNgrok: false });
+    }
+  }
+
+  // --- Combined External Connection Status Pill (ngrok + Cloudflare Relay) ---
+  function updateExternalStatusPill() {
+    const pill = $("relay-status-btn");
+    const txt = $("relay-status-text");
+    const ng = state.ngrok;
+    const rl = state.relay;
+
+    const pillClsMap = {
+      connected: "status-ok",
+      connecting: "status-warn",
+      reconnecting: "status-warn",
+      auth_error: "status-err",
+      disabled: "status-unknown",
+    };
+    const labelMap = {
+      connected: "接続中",
+      connecting: "接続中...",
+      reconnecting: "再接続中",
+      auth_error: "認証エラー",
+      disabled: "停止中",
+    };
+
+    if (ng && ng.enabled) {
+      pill.className = `status-pill ${pillClsMap[ng.state] || "status-unknown"}`;
+      txt.textContent = `外部接続 (ngrok): ${labelMap[ng.state] || ng.state}`;
+      return;
+    }
+    if (rl && rl.enabled) {
+      pill.className = `status-pill ${pillClsMap[rl.state] || "status-unknown"}`;
+      txt.textContent = `外部接続 (CF): ${labelMap[rl.state] || rl.state}`;
+      return;
+    }
+    pill.className = "status-pill status-unknown";
+    txt.textContent = "外部接続: 停止中";
+  }
+
+  // --- Embedded ngrok ---
+  function renderNgrokStatus(st) {
+    if (!st) return;
+    state.ngrok = st;
+
+    const stateMap = {
+      disabled: ["停止中", "badge-muted"],
+      connecting: ["接続中...", "badge-warn"],
+      connected: ["接続中", "badge-ok"],
+      reconnecting: ["再接続中", "badge-warn"],
+      auth_error: ["認証エラー", "badge-err"],
+    };
+    const [badgeText, badgeCls] = stateMap[st.state] || [st.state, "badge-muted"];
+    const badge = $("ngrok-state-badge");
+    badge.textContent = badgeText;
+    badge.className = `badge ${badgeCls}`;
+
+    const metaParts = [];
+    if (st.public_url) {
+      metaParts.push(`公開 URL: ${st.public_url}`);
+    }
+    if (st.requests_handled > 0) {
+      metaParts.push(`受信回数: ${st.requests_handled} 件`);
+    }
+    if (st.last_connected_at) {
+      metaParts.push(`最終接続: ${fmtTime(st.last_connected_at)}`);
+    }
+    if (st.has_token) {
+      metaParts.push("Authtoken: 保存済み");
+    }
+    $("ngrok-meta-info").textContent = metaParts.join(" / ");
+
+    const errBox = $("ngrok-error-box");
+    if (st.last_error) {
+      errBox.textContent = st.last_error;
+      errBox.classList.remove("hidden");
+    } else {
+      errBox.textContent = "";
+      errBox.classList.add("hidden");
+    }
+
+    const domainInput = $("ngrok-domain");
+    if (document.activeElement !== domainInput && st.domain) {
+      domainInput.value = st.domain;
+    }
+
+    const tokenInput = $("ngrok-token");
+    tokenInput.placeholder = st.has_token
+      ? "保存済み（変更する場合のみ新しい Authtoken を入力）"
+      : "ngrok の画面からコピーした Authtoken を貼り付け";
+
+    $("btn-ngrok-disconnect").disabled = !st.enabled;
+    $("btn-ngrok-clear-token").classList.toggle("hidden", !st.has_token);
+
+    const museBox = $("ngrok-muse-box");
+    const effectiveURL = st.public_url || (st.domain ? `https://${st.domain}` : "");
+    if (effectiveURL) {
+      try {
+        const u = new URL(effectiveURL);
+        $("ngrok-muse-host").textContent = u.host;
+        $("ngrok-muse-endpoint").textContent = `${u.origin}/api/v1/speak`;
+        $("ngrok-agent-prompt-preview").textContent = buildAgentSetupPrompt(u.host, `${u.origin}/api/v1/speak`, currentNgrokPromptOpts());
+        museBox.classList.remove("hidden");
+      } catch {
+        museBox.classList.add("hidden");
+      }
+    } else {
+      museBox.classList.add("hidden");
+    }
+
+    updateExternalStatusPill();
+  }
+
+  async function loadNgrokStatus() {
+    try {
+      const st = await api("/admin/api/ngrok");
+      renderNgrokStatus(st);
+    } catch {}
+  }
+
+  $("btn-copy-ngrok-prompt").addEventListener("click", () => {
+    const host = $("ngrok-muse-host").textContent.trim();
+    const endpoint = $("ngrok-muse-endpoint").textContent.trim();
+    if (!host || !endpoint) return;
+    if (!getActiveE2EEKey()) {
+      showToast("先に「APIキー・E2E暗号化」タブで有効な E2E 鍵を発行してください");
+      return;
+    }
+    copyText(buildAgentSetupPrompt(host, endpoint, currentNgrokPromptOpts()), "AI エージェント用セットアップ指示文をコピーしました（APIキーは含まれていません）");
+  });
+
+  $("btn-copy-ngrok-host").addEventListener("click", () => {
+    const val = $("ngrok-muse-host").textContent;
+    if (val) copyText(val, "接続先ホスト名をコピーしました");
+  });
+
+  $("btn-copy-ngrok-endpoint").addEventListener("click", () => {
+    const val = $("ngrok-muse-endpoint").textContent;
+    if (val) copyText(val, "送信先 URL をコピーしました");
+  });
+
+  $("ngrok-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const domain = $("ngrok-domain").value.trim();
+    const authtoken = $("ngrok-token").value.trim();
+    const payload = {
+      enabled: true,
+      domain,
+    };
+    if (authtoken) {
+      payload.authtoken = authtoken;
+    }
+    try {
+      const st = await api("/admin/api/ngrok", {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      $("ngrok-token").value = "";
+      renderNgrokStatus(st);
+      const msg = $("ngrok-saved-msg");
+      msg.classList.remove("hidden");
+      setTimeout(() => msg.classList.add("hidden"), 2200);
+      showToast("ngrok 設定を保存し、接続を開始しました");
+    } catch (err) {
+      showToast(`ngrok 設定エラー: ${err.message}`);
+    }
+  });
+
+  $("btn-ngrok-disconnect").addEventListener("click", async () => {
+    try {
+      const st = await api("/admin/api/ngrok/disconnect", { method: "POST" });
+      renderNgrokStatus(st);
+      showToast("ngrok 接続を切断しました");
+    } catch (err) {
+      showToast(`切断エラー: ${err.message}`);
+    }
+  });
+
+  $("btn-ngrok-clear-token").addEventListener("click", async () => {
+    if (!confirm("保存済みの ngrok Authtoken を消去して接続を停止しますか？")) return;
+    try {
+      const st = await api("/admin/api/ngrok", {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: false,
+          domain: $("ngrok-domain").value.trim(),
+          clear_token: true,
+        }),
+      });
+      $("ngrok-token").value = "";
+      renderNgrokStatus(st);
+      showToast("保存済み Authtoken を消去しました");
+    } catch (err) {
+      showToast(`エラー: ${err.message}`);
+    }
+  });
+
+  // --- Outbound Relay (Cloudflare Workers - advanced self-hosted) ---
+  function renderRelayStatus(st) {
+    if (!st) return;
+    state.relay = st;
+
+    const stateMap = {
+      disabled: ["停止中", "badge-muted"],
+      connecting: ["接続中...", "badge-warn"],
+      connected: ["接続中", "badge-ok"],
+      reconnecting: ["再接続中", "badge-warn"],
+      auth_error: ["認証エラー", "badge-err"],
+    };
+    const [badgeText, badgeCls] = stateMap[st.state] || [st.state, "badge-muted"];
+
+    const badge = $("relay-state-badge");
+    badge.textContent = badgeText;
+    badge.className = `badge ${badgeCls}`;
+
+    if (st.enabled) {
+      const cfDetails = $("cf-relay-details");
+      if (cfDetails) cfDetails.open = true;
+    }
+
+    const metaParts = [];
+    if (st.state === "connected") {
+      metaParts.push(`利用可能な APIキー: ${st.synced_key_count ?? 0} 件`);
+    }
+    if (st.requests_relayed > 0) {
+      metaParts.push(`受信回数: ${st.requests_relayed} 件`);
+    }
+    if (st.last_connected_at) {
+      metaParts.push(`最終接続: ${fmtTime(st.last_connected_at)}`);
+    }
+    if (st.has_token) {
+      metaParts.push("RELAY_TOKEN: 保存済み");
+    }
+    $("relay-meta-info").textContent = metaParts.join(" / ");
+
+    const errBox = $("relay-error-box");
+    if (st.last_error) {
+      errBox.textContent = st.last_error;
+      errBox.classList.remove("hidden");
+    } else {
+      errBox.textContent = "";
+      errBox.classList.add("hidden");
+    }
+
+    const urlInput = $("relay-url");
+    if (document.activeElement !== urlInput && st.relay_url) {
+      urlInput.value = st.relay_url;
+    }
+
+    const tokenInput = $("relay-token");
+    tokenInput.placeholder = st.has_token
+      ? "保存済み（変更する場合のみ新しいトークンを入力）"
+      : "RELAY_TOKEN を入力（16文字以上）";
+
+    $("btn-relay-disconnect").disabled = !st.enabled;
+    $("btn-relay-clear-token").classList.toggle("hidden", !st.has_token);
+
+    const museBox = $("relay-muse-box");
+    if (st.relay_url) {
+      try {
+        const u = new URL(st.relay_url);
+        $("relay-muse-host").textContent = u.host;
+        $("relay-muse-endpoint").textContent = `${u.origin}/api/v1/speak`;
+        $("relay-agent-prompt-preview").textContent = buildAgentSetupPrompt(u.host, `${u.origin}/api/v1/speak`, { isNgrok: false });
+        museBox.classList.remove("hidden");
+      } catch {
+        museBox.classList.add("hidden");
+      }
+    } else {
+      museBox.classList.add("hidden");
+    }
+
+    updateExternalStatusPill();
+  }
+
+  async function loadRelayStatus() {
+    try {
+      const st = await api("/admin/api/relay");
+      renderRelayStatus(st);
+    } catch {}
+  }
+
+  $("btn-relay-gen-token").addEventListener("click", async () => {
+    try {
+      const res = await api("/admin/api/relay/generate-token", { method: "POST" });
+      const tok = res.relay_token || "";
+      if (!tok) return;
+      $("relay-token").value = tok;
+      $("relay-generated-value").textContent = tok;
+      $("relay-generated-box").classList.remove("hidden");
+      await copyText(tok, "接続用パスワードを作成してコピーしました");
+    } catch (err) {
+      showToast(`作成エラー: ${err.message}`);
+    }
+  });
+
+  $("btn-copy-relay-gen").addEventListener("click", () => {
+    const val = $("relay-generated-value").textContent;
+    if (val) copyText(val, "接続用パスワードをコピーしました");
+  });
+
+  $("btn-copy-relay-prompt").addEventListener("click", () => {
+    const host = $("relay-muse-host").textContent.trim();
+    const endpoint = $("relay-muse-endpoint").textContent.trim();
+    if (!host || !endpoint) return;
+    if (!getActiveE2EEKey()) {
+      showToast("先に「APIキー・E2E暗号化」タブで有効な E2E 鍵を発行してください");
+      return;
+    }
+    copyText(buildAgentSetupPrompt(host, endpoint, { isNgrok: false }), "AI エージェント用セットアップ指示文をコピーしました（APIキーは含まれていません）");
+  });
+
+  $("btn-copy-relay-host").addEventListener("click", () => {
+    const val = $("relay-muse-host").textContent;
+    if (val) copyText(val, "接続先ホスト名をコピーしました");
+  });
+
+  $("btn-copy-relay-endpoint").addEventListener("click", () => {
+    const val = $("relay-muse-endpoint").textContent;
+    if (val) copyText(val, "送信先 URL をコピーしました");
+  });
+
+  $("relay-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const relayUrl = $("relay-url").value.trim();
+    const relayToken = $("relay-token").value.trim();
+    const payload = {
+      enabled: true,
+      relay_url: relayUrl,
+    };
+    if (relayToken) {
+      payload.relay_token = relayToken;
+    }
+    try {
+      const st = await api("/admin/api/relay", {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      $("relay-token").value = "";
+      $("relay-generated-box").classList.add("hidden");
+      $("relay-generated-value").textContent = "";
+      renderRelayStatus(st);
+      const msg = $("relay-saved-msg");
+      msg.classList.remove("hidden");
+      setTimeout(() => msg.classList.add("hidden"), 2200);
+      showToast("設定を保存し、接続を開始しました");
+    } catch (err) {
+      showToast(`設定エラー: ${err.message}`);
+    }
+  });
+
+  $("btn-relay-disconnect").addEventListener("click", async () => {
+    try {
+      const st = await api("/admin/api/relay/disconnect", { method: "POST" });
+      renderRelayStatus(st);
+      showToast("外部接続を切断しました");
+    } catch (err) {
+      showToast(`切断エラー: ${err.message}`);
+    }
+  });
+
+  $("btn-relay-clear-token").addEventListener("click", async () => {
+    if (!confirm("保存済みの接続用パスワードを消去して外部接続を停止しますか？")) return;
+    try {
+      const st = await api("/admin/api/relay", {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: false,
+          relay_url: $("relay-url").value.trim(),
+          clear_token: true,
+        }),
+      });
+      $("relay-token").value = "";
+      renderRelayStatus(st);
+      showToast("保存済みパスワードを消去しました");
     } catch (err) {
       showToast(`エラー: ${err.message}`);
     }
@@ -1213,6 +1690,99 @@ process.stdout.write(JSON.stringify({
     }
   });
 
+  // --- Access Logs ---
+  let accessLogTimer = null;
+
+  function scheduleLoadAccessLogs() {
+    clearTimeout(accessLogTimer);
+    accessLogTimer = setTimeout(loadAccessLogs, 200);
+  }
+
+  function accessStatusBadge(status) {
+    if (status >= 200 && status < 300) return `<span class="badge badge-ok">${status}</span>`;
+    if (status === 401 || status === 403) return `<span class="badge badge-err">${status}</span>`;
+    if (status >= 400 && status < 500) return `<span class="badge badge-warn">${status}</span>`;
+    return `<span class="badge badge-muted">${status}</span>`;
+  }
+
+  function accessViaBadge(via) {
+    if (via === "ngrok") return `<span class="badge badge-info">ngrok</span>`;
+    if (via === "relay") return `<span class="badge badge-info">CFリレー</span>`;
+    return `<span class="badge badge-muted">local</span>`;
+  }
+
+  function renderAccessSummary(summary) {
+    if (!summary) return;
+    $("access-sum-total").textContent = String(summary.total ?? 0);
+    $("access-sum-ok").textContent = String(summary.ok ?? 0);
+    $("access-sum-suspicious").textContent = String(summary.suspicious ?? 0);
+    $("access-sum-unauth").textContent = String(summary.unauthorized ?? 0);
+
+    const warnBadge = $("tab-access-warn-badge");
+    if (summary.suspicious > 0) {
+      warnBadge.textContent = String(summary.suspicious);
+      warnBadge.classList.remove("hidden");
+    } else {
+      warnBadge.classList.add("hidden");
+    }
+  }
+
+  async function loadAccessLogs() {
+    try {
+      const filter = $("access-filter-status")?.value || "all";
+      const via = $("access-filter-via")?.value || "all";
+      const q = $("access-search")?.value?.trim() || "";
+      const params = new URLSearchParams({ filter, via });
+      if (q) params.set("q", q);
+
+      const data = await api(`/admin/api/access-logs?${params.toString()}`);
+      renderAccessSummary(data.summary);
+
+      const items = data.items || [];
+      $("access-count").textContent = `${items.length} 件表示`;
+      const tbody = $("access-logs-body");
+      if (!items.length) {
+        tbody.innerHTML = `<tr><td colspan="7" class="muted" style="text-align:center; padding: 18px;">該当するアクセスログはありません</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = items.map((e) => {
+        const rowCls = e.suspicious ? "access-row-suspicious" : "";
+        const detailParts = [];
+        if (e.auth_key) detailParts.push(`<div><strong>${escapeHtml(e.auth_key)}</strong></div>`);
+        if (e.reason) detailParts.push(`<div class="muted">${escapeHtml(e.reason)}</div>`);
+        const detailHtml = detailParts.join("") || `<span class="muted">-</span>`;
+        const clientHtml = `<div><code>${escapeHtml(e.client_ip || "-")}</code></div>`
+          + (e.user_agent ? `<div class="access-ua">${escapeHtml(e.user_agent)}</div>` : "");
+        return `
+          <tr class="${rowCls}">
+            <td style="white-space:nowrap;">${escapeHtml(fmtTime(e.timestamp))}</td>
+            <td>${accessViaBadge(e.via)}</td>
+            <td>${accessStatusBadge(e.status)}</td>
+            <td class="access-path"><strong>${escapeHtml(e.method)}</strong> ${escapeHtml(e.path)}</td>
+            <td>${detailHtml}</td>
+            <td>${clientHtml}</td>
+            <td style="white-space:nowrap;">${escapeHtml(String(e.duration_ms ?? 0))}ms</td>
+          </tr>
+        `;
+      }).join("");
+    } catch {}
+  }
+
+  $("access-filter-status").addEventListener("change", loadAccessLogs);
+  $("access-filter-via").addEventListener("change", loadAccessLogs);
+  $("access-search").addEventListener("input", scheduleLoadAccessLogs);
+  $("btn-refresh-access-logs").addEventListener("click", loadAccessLogs);
+  $("btn-clear-access-logs").addEventListener("click", async () => {
+    try {
+      await api("/admin/api/access-logs", { method: "DELETE" });
+      await loadAccessLogs();
+      showToast("アクセスログをクリアしました");
+    } catch (err) {
+      showToast(`クリア失敗: ${err.message}`);
+    }
+  });
+
   // --- SSE ---
   function connectSSE() {
     const es = new EventSource("/admin/api/events");
@@ -1238,6 +1808,12 @@ process.stdout.write(JSON.stringify({
           renderPullProgress(msg.payload);
         } else if (msg.type === "embedded_log") {
           appendEmbeddedLog(msg.payload);
+        } else if (msg.type === "ngrok_status") {
+          renderNgrokStatus(msg.payload);
+        } else if (msg.type === "relay_status") {
+          renderRelayStatus(msg.payload);
+        } else if (msg.type === "access_log" || msg.type === "access_logs_cleared") {
+          scheduleLoadAccessLogs();
         }
       } catch {}
     };
@@ -1249,7 +1825,7 @@ process.stdout.write(JSON.stringify({
 
   // --- Boot ---
   async function init() {
-    await Promise.all([loadInfo(), loadSettings(), loadHistory(), loadEmbeddedStatus(), loadEmbeddedLogs(), loadE2EEKeys()]);
+    await Promise.all([loadInfo(), loadSettings(), loadNgrokStatus(), loadRelayStatus(), loadHistory(), loadEmbeddedStatus(), loadEmbeddedLogs(), loadE2EEKeys(), loadAccessLogs()]);
     renderPlayer(await api("/admin/api/player"));
     checkIrodoriHealth();
     connectSSE();

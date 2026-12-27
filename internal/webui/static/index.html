@@ -14,6 +14,10 @@
       <span id="public-addr-badge" class="badge badge-muted">API: ...</span>
     </div>
     <div class="topbar-right">
+      <button id="relay-status-btn" class="status-pill status-unknown" title="インターネット連携の状態（クリックで設定を開く）">
+        <span class="dot"></span>
+        <span id="relay-status-text">外部接続: 停止中</span>
+      </button>
       <button id="irodori-status-btn" class="status-pill status-unknown" title="クリックで TTS バックエンドの疎通を再確認">
         <span class="dot"></span>
         <span id="irodori-status-text">バックエンド確認中...</span>
@@ -54,6 +58,7 @@
     <button class="tab" data-tab="embedded">内蔵エンジン・ボイス</button>
     <button class="tab" data-tab="keys">APIキー・E2E暗号化</button>
     <button class="tab" data-tab="settings">設定・接続</button>
+    <button class="tab" data-tab="access">アクセスログ <span id="tab-access-warn-badge" class="badge badge-err hidden">0</span></button>
   </nav>
 
   <main class="container">
@@ -306,6 +311,173 @@
 
     <!-- タブ4: 設定・接続 -->
     <section id="tab-settings" class="tab-panel">
+      <!-- インターネット連携 (ngrok 標準 + Cloudflare Workers 上級者向け) -->
+      <div id="relay-card" class="card">
+        <div class="card-header-row">
+          <div class="card-title-group">
+            <h2>インターネット連携（ngrok・無料）</h2>
+            <span id="ngrok-state-badge" class="badge badge-muted">停止中</span>
+          </div>
+          <div class="job-actions">
+            <button type="button" id="btn-ngrok-disconnect" class="btn btn-danger-outline btn-sm" disabled>接続を切る</button>
+          </div>
+        </div>
+        <p class="muted">
+          Muse などの AI エージェントから自宅の PC へ読み上げを送るための設定です。無料の ngrok アカウントだけで追加ソフトなしに接続できます。
+          読み上げ文章は暗号化されたまま届くため、ngrok 側に内容が読まれることはありません。
+        </p>
+
+        <div id="ngrok-meta-info" class="emb-meta muted"></div>
+        <div id="ngrok-error-box" class="job-error hidden"></div>
+
+        <details class="helper-details" style="margin-bottom: 14px;">
+          <summary>はじめての方へ：3ステップ設定ガイドを見る</summary>
+          <div class="relay-guide-body">
+            <ol class="guide-steps">
+              <li><a href="https://dashboard.ngrok.com/signup" target="_blank" rel="noopener noreferrer" style="color: var(--primary);">ngrok</a> で無料アカウントを作成します（Google アカウント等で登録可能・クレジットカード不要）。</li>
+              <li>ngrok の画面で <strong>「Your Authtoken」</strong> と、<strong>「Domains」</strong> にある無料の固定ドメイン（<code>xxxx.ngrok-free.app</code> 等）をコピーします。</li>
+              <li>下の <strong>「ngrok Authtoken」</strong> と <strong>「固定ドメイン」</strong> に貼り付けて <strong>「保存して接続」</strong> を押せば完了です。</li>
+            </ol>
+            <div class="job-actions">
+              <a
+                href="https://github.com/AppleNectar/tts-adapter/blob/main/docs/ngrok-guide.md"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn btn-secondary btn-sm"
+              >詳しい手順・セキュリティ説明・Q&amp;A を読む</a>
+            </div>
+          </div>
+        </details>
+
+        <form id="ngrok-form" class="settings-form">
+          <label>
+            <span>ngrok Authtoken（必須・安全に保護して保存されます）</span>
+            <input type="password" id="ngrok-token" autocomplete="new-password" placeholder="ngrok の画面からコピーした Authtoken を貼り付け" />
+          </label>
+
+          <label>
+            <span>固定ドメイン（強く推奨・空欄だと再起動のたびに URL が変わり、AI エージェント側の再登録と APIキー再入力が必要になります）</span>
+            <input type="text" id="ngrok-domain" placeholder="例: your-name.ngrok-free.app" />
+          </label>
+
+          <div class="form-actions">
+            <button type="submit" id="btn-ngrok-connect" class="btn btn-primary">保存して接続</button>
+            <button type="button" id="btn-ngrok-clear-token" class="btn btn-danger-outline btn-sm hidden">保存済みトークンを消去</button>
+            <span id="ngrok-saved-msg" class="saved-msg hidden">保存しました</span>
+          </div>
+        </form>
+
+        <div id="ngrok-muse-box" class="alert-box hidden">
+          <div class="alert-title">AI エージェント（Muse など）への登録情報</div>
+          <p class="muted" style="margin: 0 0 10px; font-size: 0.85rem;">
+            下のボタンを押してセットアップ指示文をコピーし、お使いの AI エージェントへそのまま貼り付けてください。
+            <strong>APIキーは指示文に含まれない</strong>ため、エージェントから安全な入力画面（シークレット登録など）を案内されたら、「APIキー・E2E暗号化」タブで発行したキーを登録してください。
+          </p>
+          <div class="job-actions" style="margin-bottom: 10px;">
+            <button type="button" id="btn-copy-ngrok-prompt" class="btn btn-primary btn-sm">AI エージェント用セットアップ指示文をコピー</button>
+          </div>
+          <div class="e2ee-field-list">
+            <div>
+              <div class="muted">接続先ホスト名（コネクター登録用）</div>
+              <div class="code-copy-row">
+                <code id="ngrok-muse-host"></code>
+                <button type="button" id="btn-copy-ngrok-host" class="btn btn-secondary btn-sm">コピー</button>
+              </div>
+            </div>
+            <div>
+              <div class="muted">送信先 URL</div>
+              <div class="code-copy-row">
+                <code id="ngrok-muse-endpoint"></code>
+                <button type="button" id="btn-copy-ngrok-endpoint" class="btn btn-secondary btn-sm">コピー</button>
+              </div>
+            </div>
+          </div>
+          <details class="helper-details">
+            <summary>コピーされるセットアップ指示文の内容を確認する</summary>
+            <pre id="ngrok-agent-prompt-preview" class="log-viewer" style="margin-top: 8px;"></pre>
+          </details>
+        </div>
+
+        <!-- 上級者向け: Cloudflare Workers 自前リレー (CLI 構築) -->
+        <details id="cf-relay-details" class="helper-details" style="margin-top: 18px;">
+          <summary>上級者向け：Cloudflare Workers 自前リレー（CLI 構築・エッジ遮断あり）</summary>
+          <div class="relay-guide-body">
+            <div class="card-header-row" style="margin-bottom: 8px;">
+              <div class="card-title-group">
+                <strong>Cloudflare Workers リレー</strong>
+                <span id="relay-state-badge" class="badge badge-muted">停止中</span>
+              </div>
+              <div class="job-actions">
+                <button type="button" id="btn-relay-disconnect" class="btn btn-danger-outline btn-sm" disabled>接続を切る</button>
+              </div>
+            </div>
+            <p class="muted" style="margin-top: 0;">
+              <code>relay/cloudflare-worker</code> を Wrangler CLI でご自身の Cloudflare アカウントにデプロイした場合の接続設定です（ngrok とは排他で切り替わります）。
+              詳しい構築手順は <code>relay/cloudflare-worker/README.md</code> を参照してください。
+            </p>
+
+            <div id="relay-meta-info" class="emb-meta muted"></div>
+            <div id="relay-error-box" class="job-error hidden"></div>
+
+            <form id="relay-form" class="settings-form">
+              <label>
+                <span>リレー URL（<code>https://...workers.dev</code>）</span>
+                <input type="url" id="relay-url" placeholder="https://tts-adapter-relay.your-name.workers.dev" />
+              </label>
+
+              <label>
+                <span>接続トークン（Worker の <code>RELAY_TOKEN</code> と同じ値）</span>
+                <div class="inline-form">
+                  <input type="password" id="relay-token" autocomplete="new-password" placeholder="RELAY_TOKEN を入力（16文字以上）" />
+                  <button type="button" id="btn-relay-gen-token" class="btn btn-secondary">トークン自動生成＆コピー</button>
+                </div>
+              </label>
+
+              <div id="relay-generated-box" class="alert-box hidden">
+                <div class="alert-title">新しい RELAY_TOKEN を作成しました（Worker 側シークレットにも同じ値を設定してください）</div>
+                <div class="code-copy-row">
+                  <code id="relay-generated-value"></code>
+                  <button type="button" id="btn-copy-relay-gen" class="btn btn-primary btn-sm">再コピー</button>
+                </div>
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" id="btn-relay-connect" class="btn btn-primary">保存して接続</button>
+                <button type="button" id="btn-relay-clear-token" class="btn btn-danger-outline btn-sm hidden">保存済みトークンを消去</button>
+                <span id="relay-saved-msg" class="saved-msg hidden">保存しました</span>
+              </div>
+            </form>
+
+            <div id="relay-muse-box" class="alert-box hidden">
+              <div class="alert-title">Cloudflare リレー接続情報</div>
+              <div class="job-actions" style="margin-bottom: 10px;">
+                <button type="button" id="btn-copy-relay-prompt" class="btn btn-primary btn-sm">AI エージェント用セットアップ指示文をコピー</button>
+              </div>
+              <div class="e2ee-field-list">
+                <div>
+                  <div class="muted">接続先ホスト名</div>
+                  <div class="code-copy-row">
+                    <code id="relay-muse-host"></code>
+                    <button type="button" id="btn-copy-relay-host" class="btn btn-secondary btn-sm">コピー</button>
+                  </div>
+                </div>
+                <div>
+                  <div class="muted">送信先 URL</div>
+                  <div class="code-copy-row">
+                    <code id="relay-muse-endpoint"></code>
+                    <button type="button" id="btn-copy-relay-endpoint" class="btn btn-secondary btn-sm">コピー</button>
+                  </div>
+                </div>
+              </div>
+              <details class="helper-details">
+                <summary>コピーされるセットアップ指示文の内容を確認する</summary>
+                <pre id="relay-agent-prompt-preview" class="log-viewer" style="margin-top: 8px;"></pre>
+              </details>
+            </div>
+          </div>
+        </details>
+      </div>
+
       <div class="card">
         <h2>TTS バックエンド設定</h2>
         <form id="settings-form" class="settings-form">
@@ -408,6 +580,82 @@
             <span id="settings-saved-msg" class="saved-msg hidden">保存しました</span>
           </div>
         </form>
+      </div>
+    </section>
+
+    <!-- タブ5: アクセスログ -->
+    <section id="tab-access" class="tab-panel">
+      <div class="card">
+        <div class="card-header-row">
+          <div>
+            <h2>外部 API アクセスログ</h2>
+            <p class="muted" style="margin: 4px 0 0;">
+              ngrok・Cloudflare リレー・ローカル受信 API へのアクセスをリアルタイムに記録します。不審なスキャン（404）や認証失敗（401）、連打ブロック（429）の確認に使えます。
+            </p>
+          </div>
+          <div class="job-actions">
+            <button type="button" id="btn-refresh-access-logs" class="btn btn-secondary btn-sm">更新</button>
+            <button type="button" id="btn-clear-access-logs" class="btn btn-danger-outline btn-sm">ログをクリア</button>
+          </div>
+        </div>
+
+        <div class="access-summary-grid">
+          <div class="summary-card">
+            <div class="summary-label">合計アクセス</div>
+            <div id="access-sum-total" class="summary-value">0</div>
+          </div>
+          <div class="summary-card summary-ok">
+            <div class="summary-label">正常 (2xx)</div>
+            <div id="access-sum-ok" class="summary-value">0</div>
+          </div>
+          <div class="summary-card summary-warn">
+            <div class="summary-label">不審・拒否 (4xx)</div>
+            <div id="access-sum-suspicious" class="summary-value">0</div>
+          </div>
+          <div class="summary-card summary-err">
+            <div class="summary-label">認証失敗 (401/403)</div>
+            <div id="access-sum-unauth" class="summary-value">0</div>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <select id="access-filter-status">
+            <option value="all">すべて表示</option>
+            <option value="suspicious">不審・拒否のみ (4xx)</option>
+            <option value="ok">正常のみ (2xx)</option>
+          </select>
+          <select id="access-filter-via">
+            <option value="all">すべての経路</option>
+            <option value="ngrok">ngrok</option>
+            <option value="relay">Cloudflare リレー</option>
+            <option value="local">ローカル (8090)</option>
+          </select>
+          <input type="search" id="access-search" placeholder="パス・IP・理由・キー名で検索..." />
+          <span id="access-count" class="muted">0 件</span>
+        </div>
+
+        <div class="access-table-wrap">
+          <table class="access-table">
+            <thead>
+              <tr>
+                <th>時刻</th>
+                <th>経路</th>
+                <th>結果</th>
+                <th>アクセス先</th>
+                <th>詳細（キー名 / 拒否理由）</th>
+                <th>接続元（参考）</th>
+                <th>時間</th>
+              </tr>
+            </thead>
+            <tbody id="access-logs-body">
+              <tr><td colspan="7" class="muted" style="text-align:center; padding: 18px;">アクセスログはまだありません</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p class="muted" style="margin: 10px 0 0; font-size: 0.8rem;">
+          ※ メモリ上に最新 500 件まで保持されます（アプリ再起動でリセット）。APIキーの平文や読み上げ本文は記録されません。不審なアクセスが続く場合は「設定・接続」タブの「接続を切る」から外部接続を停止してください。
+        </p>
       </div>
     </section>
   </main>

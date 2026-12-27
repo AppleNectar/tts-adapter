@@ -13,7 +13,9 @@ import (
 	"tts-adapter/internal/embedded"
 	"tts-adapter/internal/events"
 	"tts-adapter/internal/irodori"
+	"tts-adapter/internal/ngroktunnel"
 	"tts-adapter/internal/pipeline"
+	"tts-adapter/internal/relay"
 	"tts-adapter/internal/store"
 )
 
@@ -25,10 +27,13 @@ type Servers struct {
 	embedded   *embedded.Manager
 	pipeline   *pipeline.Manager
 	broker     *events.Broker
+	relay      *relay.Manager
+	ngrok      *ngroktunnel.Manager
 
 	publicSrv  *http.Server
 	adminSrv   *http.Server
 	pubLimiter *tokenBucket
+	accessLogs *accessLogStore
 }
 
 func New(publicAddr, adminAddr string, st *store.Store, ic *irodori.Client, emb *embedded.Manager, pm *pipeline.Manager, broker *events.Broker) *Servers {
@@ -41,10 +46,34 @@ func New(publicAddr, adminAddr string, st *store.Store, ic *irodori.Client, emb 
 		pipeline:   pm,
 		broker:     broker,
 		pubLimiter: newTokenBucket(5.0, 30),
+		accessLogs: newAccessLogStore(broker),
 	}
+	s.relay = relay.NewManager(st, s.publicHandlerWithVia("relay"), broker)
+	s.relay.SetOnBlocked(func(method, path string, status int, reason string) {
+		s.accessLogs.Record(AccessLogEntry{
+			Via:      "relay",
+			Method:   method,
+			Path:     path,
+			Status:   status,
+			ClientIP: "cloudflare-relay",
+			Reason:   reason,
+		})
+	})
+	s.ngrok = ngroktunnel.NewManager(st, s.publicHandlerWithVia("ngrok"), broker)
+	s.ngrok.SetOnBlocked(func(r *http.Request, status int, reason string) {
+		s.accessLogs.Record(AccessLogEntry{
+			Via:       "ngrok",
+			Method:    r.Method,
+			Path:      r.URL.Path,
+			Status:    status,
+			ClientIP:  extractDisplayClientIP(r, "ngrok"),
+			UserAgent: r.UserAgent(),
+			Reason:    reason,
+		})
+	})
 	s.publicSrv = &http.Server{
 		Addr:              publicAddr,
-		Handler:           s.publicHandler(),
+		Handler:           s.publicHandlerWithVia("local"),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -100,7 +129,30 @@ func (s *Servers) PublicAddr() string {
 	return s.publicAddr
 }
 
+func (s *Servers) StartExternal(ctx context.Context) {
+	if s.ngrok != nil {
+		s.ngrok.Start(ctx)
+	}
+	if s.relay != nil {
+		s.relay.Start(ctx)
+	}
+}
+
+func (s *Servers) Relay() *relay.Manager {
+	return s.relay
+}
+
+func (s *Servers) Ngrok() *ngroktunnel.Manager {
+	return s.ngrok
+}
+
 func (s *Servers) Shutdown(ctx context.Context) {
+	if s.ngrok != nil {
+		s.ngrok.Shutdown()
+	}
+	if s.relay != nil {
+		s.relay.Shutdown()
+	}
 	_ = s.publicSrv.Shutdown(ctx)
 	_ = s.adminSrv.Shutdown(ctx)
 }

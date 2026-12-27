@@ -57,6 +57,7 @@ func main() {
 	if err := srvs.Start(); err != nil {
 		log.Fatalf("failed to start servers: %v", err)
 	}
+	srvs.StartExternal(ctx)
 
 	// Auto-start embedded engine in the background if configured and model is already cached locally.
 	if initSettings, err := st.GetSettings(); err == nil &&

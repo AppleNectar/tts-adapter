@@ -1,0 +1,3 @@
+# Copy to .dev.vars for local `wrangler dev`, or set via Cloudflare Dashboard / `wrangler secret put RELAY_TOKEN`.
+# Generate a strong random token (32+ bytes) from tts-adapter Admin UI -> Settings -> Relay.
+RELAY_TOKEN=replace-with-strong-random-token-from-tts-adapter

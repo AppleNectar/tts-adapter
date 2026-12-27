@@ -8,8 +8,13 @@ HTTPでテキストを受信し、音声合成（TTS）して PC スピーカー
 ## 主な機能
 - **内蔵 TTS エンジン管理**: `irodori-cpu-windows.exe` を起動時に `data/bin/` へ自動展開し、`127.0.0.1` 空きポート＋セッション専用 APIキーで裏起動（Windows Job Object でアプリ終了時に確実に停止）。モデルは `data/models/` へ SHA-256 検証付きで自動取得・進捗表示
 - **固定ボイス管理 UI**: 既存の `.voice.gguf` ファイルのアップロード登録、参照 WAV ファイルからの変換、またはサンプル音声の自動生成に対応し、内蔵エンジン起動時に自動で `--add-voice` として渡して長文読み上げに即利用可能
-- **外部受信 HTTP API (`127.0.0.1:8090`)**: サーバー発行の APIキー（`Authorization: Bearer <key>` または `X-API-Key`）と **E2E 暗号化（X25519 + HKDF-SHA256 + AES-256-GCM）が必須**（平文リクエストは全面拒否）。デフォルトはローカル待ち受け（Cloudflare Tunnel 等のリバースプロキシ経由での公開を推奨）
-- **管理コンソール (`127.0.0.1:8091`)**: バイナリ内蔵Web UI（履歴閲覧・検索・PC再再生・ブラウザ試聴・WAVダウンロード・削除・APIキー発行/失効・E2E公開鍵管理/ローテーション・内蔵エンジン管理・外部バックエンド疎通確認）
+- **外部受信 HTTP API (`127.0.0.1:8090`) & 外部連携（ngrok 内蔵 / 自前リレー）**: サーバー発行の APIキー（`Authorization: Bearer <key>` または `X-API-Key`）と **E2E 暗号化（X25519 + HKDF-SHA256 + AES-256-GCM）が必須**（平文リクエストは全面拒否）。**ngrok（`ngrok-go`）を内蔵**しており無料アカウント 1 つで外部公開できるほか、上級者向けに Cloudflare Workers 自前リレーや Cloudflare Tunnel にも対応
+- **管理コンソール (`127.0.0.1:8091`)**: バイナリ内蔵Web UI（履歴閲覧・検索・PC再再生・ブラウザ試聴・WAVダウンロード・削除・APIキー発行/失効・E2E公開鍵管理/ローテーション・ngrok / Cloudflare リレー接続設定・外部 API アクセスログ監視・内蔵エンジン管理・外部バックエンド疎通確認）
+
+> **はじめての方へ（一般ユーザー向けガイド）**  
+> ダウンロード・展開・初回モデル取得・外部連携までの手順を専門用語なしでまとめています：
+> - **[はじめてガイド（ダウンロード〜初期設定）](docs/getting-started.md)**
+> - **[インターネット連携ガイド（ngrok・無料）](docs/ngrok-guide.md)**
 - **自動再生パイプライン**: 合成キュー → WAV保存 → WASAPI直列再生キュー（音量・ミュート・一時停止・スキップ・全停止・自動再生ON/OFF）
 - **Windowsタスクトレイ常駐**: 単一 `.exe` で起動し、トレイメニューから管理画面オープン・自動再生切替・停止・終了を操作可能
 
@@ -17,12 +22,14 @@ HTTPでテキストを受信し、音声合成（TTS）して PC スピーカー
 
 ```mermaid
 flowchart LR
-    Client["外部クライアント\n(AIエージェント / curl等)"] -->|"HTTPS + API Key"| Tunnel["Cloudflare Tunnel 等\n(任意 / WAF・レート制限)"]
-    Tunnel -->|"POST /api/v1/speak"| PublicAPI["受信 HTTP API\n127.0.0.1:8090"]
+    Client["外部クライアント\n(Muse / curl等)"] -->|"HTTPS + X-API-Key\n+ E2E暗号文"| Edge["内蔵 ngrok (*.ngrok-free.app)\nまたは Cloudflare リレー / Tunnel"]
+    Edge <-->|"外向きトンネル接続"| RelayClient["内蔵外部接続クライアント\n(ngrok-go / relay)"]
+    Edge -.->|"Tunnel 経由の場合"| PublicAPI["受信 HTTP API\n127.0.0.1:8090"]
     Browser["ローカルブラウザ\n(管理コンソール)"] <-->|"REST + SSE\n(CSRF / Host検証)"| AdminAPI["管理 HTTP API & UI\n127.0.0.1:8091"]
 
     subgraph App["tts-adapter.exe (Windows Single Binary)"]
-        PublicAPI --> Auth["API Key 認証\n(SHA-256)"]
+        RelayClient --> PublicAPI
+        PublicAPI --> Auth["API Key 認証 (SHA-256)\n+ E2E復号 (DPAPI保護鍵)"]
         Auth --> SynthQ["合成キュー\n(直列ワーカー)"]
         SynthQ -->|"メタデータ・WAV保存"| Storage["SQLite (data/app.db)\n+ data/audio/*.wav"]
         SynthQ --> PlayQ["再生キュー\n(直列プレイヤー)"]
@@ -30,6 +37,7 @@ flowchart LR
         AdminAPI <--> Storage
         AdminAPI <--> PlayQ
         AdminAPI <--> Auth
+        AdminAPI <--> RelayClient
         AdminAPI <--> EmbMgr["内蔵エンジン管理\n(展開 / モデルDL / ボイス)"]
         Tray["Windows タスクトレイ"] <--> PlayQ
         Tray -->|"管理画面を開く"| Browser
@@ -59,7 +67,9 @@ flowchart LR
 
 ## 入手・ビルド方法
 
-[Releases](https://github.com/AppleNectar/tts-adapter/releases) からビルド済みの `tts-adapter-windows-amd64.exe`（`irodori-cpu-windows.exe` 同梱済み）をダウンロードするか、Go 環境でソースからビルドします：
+[Releases](https://github.com/AppleNectar/tts-adapter/releases) から **`tts-adapter-windows-amd64.zip`**（`irodori-cpu-windows.exe` 同梱済み）をダウンロードして展開します（展開すると `tts-adapter/` フォルダ配下に `tts-adapter.exe` とドキュメント一式が収まります。初回導入の詳しい手順は **[docs/getting-started.md](docs/getting-started.md)** を参照）。
+
+ソースからビルドする場合は Go 環境で以下を実行します：
 
 ```powershell
 # 1. 同梱用の irodori-cpu-windows バイナリを取得・SHA-256検証・圧縮配置（初回または更新時）
@@ -94,7 +104,7 @@ go build -o tts-adapter.exe ./cmd/tts-adapter
 ## 外部 API 仕様
 
 ### 認証と E2E 暗号化（必須）
-`/api/v1/health` 以外のエンドポイントは、管理画面の **「APIキー・E2E暗号化」** タブで発行した API キーが必須です。以下のいずれかのヘッダで指定します：
+すべての外部公開エンドポイント（`/api/v1/health`・`/api/v1/speak`・`/api/v1/jobs/{id}`）は、管理画面の **「APIキー・E2E暗号化」** タブで発行した API キーおよびレート制限が必須です。以下のいずれかのヘッダで指定します：
 
 - `Authorization: Bearer <発行したAPIキー>`
 - `X-API-Key: <発行したAPIキー>`
@@ -178,7 +188,7 @@ E2E 秘匿性を維持するため、`text`・`model`・`voice`・`audio_path` �
 ---
 
 ### `GET /api/v1/health`
-本サーバーの死活確認エンドポイントです（認証不要・内部構成情報は返しません）。
+本サーバーの死活確認エンドポイントです（**API キー認証およびレート制限が必須**・内部構成情報は返しません）。未認証リクエストには `401 Unauthorized` を返し、自宅 PC の稼働状態が第三者から観測されないようにしています。
 
 ```json
 {
@@ -205,7 +215,27 @@ echo '{"text":"こんにちは、E2E暗号化テストです。"}' | \
 
 ---
 
-## Cloudflare Tunnel を使った外部公開（設定例）
+## インターネット経由での外部公開
+
+### 方法 A：内蔵 ngrok（標準・おすすめ・無料アカウント 1 つ）
+
+`tts-adapter.exe` に `ngrok-go` を内蔵しているため、追加ソフトのインストールや独自ドメイン購入なしで外部公開できます。  
+詳しい手順・セキュリティ説明・Q&A は **[インターネット連携ガイド（docs/ngrok-guide.md）](docs/ngrok-guide.md)** を参照してください。
+
+1. [ngrok](https://dashboard.ngrok.com/signup) で無料アカウントを作成（Google ログイン可・クレジットカード不要）。
+2. ダッシュボードから **Authtoken** と無料の **固定ドメイン**（`*.ngrok-free.app` 等）をコピー。
+3. 管理画面の **「設定・接続」** タブ → **「インターネット連携（ngrok・無料）」** へ貼り付けて **「保存して接続」** をクリック（Authtoken は Windows DPAPI で保護保存されます）。
+4. 接続後に表示される **「AI エージェント用セットアップ指示文をコピー」** ボタンを押して対象のエージェントへ貼り付けます（APIキーは指示文に含めず、エージェント側の安全なシークレット登録機能で入力します）。
+   - 連携を停止する方法（アプリ側の切断・ngrok 側の Authtoken 無効化／ドメイン削除）は **[docs/ngrok-guide.md#インターネット連携を停止する方法](docs/ngrok-guide.md#インターネット連携を停止する方法)** を参照してください。
+
+### 方法 B：Cloudflare Workers 自前リレー（上級者向け・CLI 構築・エッジ遮断あり）
+
+Wrangler CLI を使ってご自身の Cloudflare アカウントにリレー Worker（[`relay/cloudflare-worker/`](relay/cloudflare-worker/)）をデプロイすると、エッジ側での `X-API-Key` SHA-256 事前遮断・レート制限と 1 日 10 万リクエストの無料枠を利用できます。  
+デプロイ手順は **[relay/cloudflare-worker/README.md](relay/cloudflare-worker/README.md)** を参照し、管理画面の「設定・接続」タブ → **「上級者向け：Cloudflare Workers 自前リレー」** へ設定してください。
+
+---
+
+## Cloudflare Tunnel を使った外部公開（独自ドメインをお持ちの場合）
 
 ### 前提条件
 - Cloudflare アカウントおよび Cloudflare で DNS 管理しているドメインがあること
@@ -282,8 +312,8 @@ cloudflared service install
 ### 開通確認
 
 ```bash
-# 疎通確認（認証不要・カスタムルールで全パス制限している場合は X-API-Key を付与）
-curl https://tts.example.com/api/v1/health
+# 疎通確認（APIキー必須）
+curl -H "X-API-Key: <発行したAPIキー>" https://tts.example.com/api/v1/health
 
 # E2E 暗号化＋音声生成＆自動再生テスト
 echo '{"text":"Cloudflare Tunnel 経由の E2E 暗号化テストです。"}' | \
@@ -304,17 +334,18 @@ echo '{"text":"Cloudflare Tunnel 経由の E2E 暗号化テストです。"}' | 
 - デフォルトは `127.0.0.1` 待ち受けです。LAN内の別端末から直接アクセスしたい場合のみ `--public-addr 0.0.0.0:8090` を明示指定してください（その場合、LAN内は平文HTTP通信になります）。
 
 ### 2. 通信経路とペイロードの扱い
-- `POST /api/v1/speak` は **E2E 暗号化（X25519 + HKDF-SHA256 + AES-256-GCM）が必須** のため、Cloudflare Tunnel やリレー等のプロキシで TLS が一時終端されても、本文（`text`・`model`・`voice`）は中継事業者から復号できません。またレスポンス側にも復号後の本文は返しません。
-- ただし、認証ヘッダ（`X-API-Key`）や送信時刻・暗号文サイズ・`job_id`・ステータス等のメタデータは保護のため **HTTPS 終端（Cloudflare Tunnel 等）または VPN 経由** での接続を前提としてください。
+- `POST /api/v1/speak` は **E2E 暗号化（X25519 + HKDF-SHA256 + AES-256-GCM）が必須** のため、ngrok・Cloudflare Workers リレー・Cloudflare Tunnel 等のプロキシで TLS が一時終端されても、本文（`text`・`model`・`voice`）は中継事業者から復号できません。またレスポンス側にも復号後の本文は返しません。
+- ただし、認証ヘッダ（`X-API-Key`）や送信時刻・暗号文サイズ・`job_id`・ステータス等のメタデータは保護のため **HTTPS 終端（ngrok / Cloudflare 等）または VPN 経由** での接続を前提としてください。
+- **ngrok 無料プラン利用時の補足**: ngrok 無料プランではエッジ側での `X-API-Key` 事前遮断が行えないため、未認証リクエストも自宅 PC の `tts-adapter` までは到達します。ただし `tts-adapter` 内蔵トンネルは公開 API（`/api/v1/health`, `/api/v1/speak`, `/api/v1/jobs/{id}`）のみへ直結し（管理画面 `8091` や TTS バックエンドは一切非公開）、到着直後にアプリ内レート制限（`429`）・64 KiB 上限（`413`）・SHA-256 API キー認証（`401`）・E2E 復号・リプレイ防止（`409`）を適用します。エッジ事前遮断が必要な場合は Cloudflare Workers 自前リレーまたは Cloudflare Tunnel + WAF をご利用ください。
 
 ### 3. ローカル保存データと秘密鍵・機密情報の取り扱い
-- E2E 復号用の秘密鍵は Windows DPAPI（現在ユーザー限定）で保護して `data/app.db` に保存されます（別ユーザーや別 PC へ `app.db` をコピーしても復号できません）。
+- E2E 復号用の秘密鍵、ngrok の Authtoken、Cloudflare リレー接続トークン（`RELAY_TOKEN`）は Windows DPAPI（現在ユーザー限定・用途別エントロピー）で保護して `data/app.db` に保存されます（別ユーザーや別 PC へ `app.db` をコピーしても復号できません）。
 - 一方、復号後のテキストは `data/app.db`（SQLite）、生成された音声は `data/audio/` 配下に **平文で保存** されます。また、自動再生ON時はスピーカーから音声として出力されます。
 - **パスワード、APIキー、個人情報などの機密情報は送信しないでください。**
 - 物理盗難や共有PCでの閲覧リスクを抑えるため、OS標準のディスク暗号化（BitLocker等）の有効化と、管理画面からの履歴保持件数（`max_history`）の適切な設定を推奨します。
 
 ### 4. APIキー管理とDoS対策
-- 発行した APIキー（`ttsa_...`）は発行時の1回のみ表示され、DBには SHA-256 ハッシュのみ保存されます。漏洩した疑いがある場合は、管理画面から速やかに **失効（Revoke）** してください。
+- 発行した APIキー（`ttsa_...`）は発行時の1回のみ表示され、DBには SHA-256 ハッシュのみ保存されます。漏洩した疑いがある場合は、管理画面から速やかに **失効（Revoke）** してください。なお、APIキーの失効だけでは ngrok 等の外部経路自体は閉じないため、外部からの到達自体を止めたい場合は **[インターネット連携を停止する方法](docs/ngrok-guide.md#インターネット連携を停止する方法)** に従ってアプリ側の切断および ngrok 側の Authtoken 無効化・ドメイン削除を行ってください。
 - 本アプリ側でもリクエストサイズ上限（64 KiB）・文字数上限（4,000文字）・アプリ内レート制限・リプレイ防止・キュー上限を設けており、復号前に API キーを検証します。外部公開時は Cloudflare WAF 等で **レート制限（Rate Limiting）** やヘッダ検証を併用すると、より確実に負荷攻撃を防げます。
 
 ---
