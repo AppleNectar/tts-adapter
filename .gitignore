@@ -7,3 +7,4 @@
 *.db-wal
 /internal/embedded/bin/irodori-cpu-windows.exe.gz
 /internal/embedded/bin/meta.json
+/.agent-notes/

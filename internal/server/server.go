@@ -26,8 +26,9 @@ type Servers struct {
 	pipeline   *pipeline.Manager
 	broker     *events.Broker
 
-	publicSrv *http.Server
-	adminSrv  *http.Server
+	publicSrv  *http.Server
+	adminSrv   *http.Server
+	pubLimiter *tokenBucket
 }
 
 func New(publicAddr, adminAddr string, st *store.Store, ic *irodori.Client, emb *embedded.Manager, pm *pipeline.Manager, broker *events.Broker) *Servers {
@@ -39,6 +40,7 @@ func New(publicAddr, adminAddr string, st *store.Store, ic *irodori.Client, emb 
 		embedded:   emb,
 		pipeline:   pm,
 		broker:     broker,
+		pubLimiter: newTokenBucket(5.0, 30),
 	}
 	s.publicSrv = &http.Server{
 		Addr:              publicAddr,

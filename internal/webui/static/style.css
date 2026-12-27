@@ -644,3 +644,23 @@ input:focus, select:focus {
   opacity: 0.5;
   cursor: not-allowed;
 }
+
+.e2ee-field-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.helper-details {
+  margin-top: 12px;
+  border-top: 1px solid rgba(56, 189, 248, 0.25);
+  padding-top: 10px;
+}
+
+.helper-details summary {
+  cursor: pointer;
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--primary);
+  user-select: none;
+}

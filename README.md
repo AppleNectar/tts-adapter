@@ -8,8 +8,8 @@ HTTPでテキストを受信し、音声合成（TTS）して PC スピーカー
 ## 主な機能
 - **内蔵 TTS エンジン管理**: `irodori-cpu-windows.exe` を起動時に `data/bin/` へ自動展開し、`127.0.0.1` 空きポート＋セッション専用 APIキーで裏起動（Windows Job Object でアプリ終了時に確実に停止）。モデルは `data/models/` へ SHA-256 検証付きで自動取得・進捗表示
 - **固定ボイス管理 UI**: 既存の `.voice.gguf` ファイルのアップロード登録、参照 WAV ファイルからの変換、またはサンプル音声の自動生成に対応し、内蔵エンジン起動時に自動で `--add-voice` として渡して長文読み上げに即利用可能
-- **外部受信 HTTP API (`127.0.0.1:8090`)**: サーバー発行の APIキー（`Authorization: Bearer <key>` または `X-API-Key`）が必須。デフォルトはローカル待ち受け（Cloudflare Tunnel 等のリバースプロキシ経由での公開を推奨）
-- **管理コンソール (`127.0.0.1:8091`)**: バイナリ内蔵Web UI（履歴閲覧・検索・PC再再生・ブラウザ試聴・WAVダウンロード・削除・APIキー発行/失効・内蔵エンジン管理・外部バックエンド疎通確認）
+- **外部受信 HTTP API (`127.0.0.1:8090`)**: サーバー発行の APIキー（`Authorization: Bearer <key>` または `X-API-Key`）と **E2E 暗号化（X25519 + HKDF-SHA256 + AES-256-GCM）が必須**（平文リクエストは全面拒否）。デフォルトはローカル待ち受け（Cloudflare Tunnel 等のリバースプロキシ経由での公開を推奨）
+- **管理コンソール (`127.0.0.1:8091`)**: バイナリ内蔵Web UI（履歴閲覧・検索・PC再再生・ブラウザ試聴・WAVダウンロード・削除・APIキー発行/失効・E2E公開鍵管理/ローテーション・内蔵エンジン管理・外部バックエンド疎通確認）
 - **自動再生パイプライン**: 合成キュー → WAV保存 → WASAPI直列再生キュー（音量・ミュート・一時停止・スキップ・全停止・自動再生ON/OFF）
 - **Windowsタスクトレイ常駐**: 単一 `.exe` で起動し、トレイメニューから管理画面オープン・自動再生切替・停止・終了を操作可能
 
@@ -93,65 +93,63 @@ go build -o tts-adapter.exe ./cmd/tts-adapter
 
 ## 外部 API 仕様
 
-### 認証
-`/api/v1/health` 以外のエンドポイントは、管理画面の「APIキー管理」タブで発行したAPIキーが必須です。以下のいずれかのヘッダで指定します：
+### 認証と E2E 暗号化（必須）
+`/api/v1/health` 以外のエンドポイントは、管理画面の **「APIキー・E2E暗号化」** タブで発行した API キーが必須です。以下のいずれかのヘッダで指定します：
 
 - `Authorization: Bearer <発行したAPIキー>`
 - `X-API-Key: <発行したAPIキー>`
 
+さらに **`POST /api/v1/speak` は E2E 暗号化（`X25519-HKDF-SHA256-AES-256-GCM`）が必須** です。平文 JSON（`{"text": "..."}`）は拒否されます。
+- 初回起動時に X25519 鍵ペアが自動生成され、秘密鍵は Windows DPAPI（現在ユーザー限定）で保護してローカル SQLite に保存されます（秘密鍵は外部へ出力されません）。
+- 管理画面から **公開鍵と `kid`** をコピーしてクライアント側へ設定し、鍵ローテーション時は旧鍵が自動で `decrypt_only`（移行猶予）へ移ります。
+
 ---
 
 ### `POST /api/v1/speak`
-テキストを受信して音声合成キューに投入します（非同期処理のため即座に `202 Accepted` を返します）。  
-リクエストボディの上限は **1MB**、`text` の文字数上限は **4,000文字** です。
+E2E 暗号化されたテキストを受信・復号して音声合成キューに投入します（非同期処理のため即座に `202 Accepted` を返します）。  
+リクエストボディの上限は **64 KiB**、復号後 `text` の文字数上限は **4,000文字** です。
 
-#### リクエスト JSON
+#### 外側エンベロープ JSON（リクエストボディ）
+```json
+{
+  "v": 1,
+  "alg": "X25519-HKDF-SHA256-AES-256-GCM",
+  "kid": "ek_20261227_a1b2c3",
+  "epk": "<base64url(32B 一時X25519公開鍵)>",
+  "salt": "<base64url(32B ランダムソルト)>",
+  "nonce": "<base64url(12B ランダムナンス)>",
+  "ciphertext": "<base64url(暗号文 || 16B GCM認証タグ)>"
+}
+```
+- 公開鍵・`epk`・`salt`・`nonce`・`ciphertext` はすべてパディングなし `base64url`（RFC 4648 §5、Node.js の JWK `x` および `toString("base64url")` と同一形式）。
+- **HKDF-SHA256**: `ikm = X25519(ephemeral_priv, server_pub)`、`salt` = 上記 32B、`info = "tts-adapter:e2ee:v1:" + kid`、出力 32B（AES-256 鍵）。
+- **AAD（UTF-8・LF区切り）**: `tts-adapter:speak:v1\n1\nX25519-HKDF-SHA256-AES-256-GCM\n<kid>\n<epk>\n<salt>\n<nonce>`
+
+#### 内側平文 JSON（暗号化対象）
 
 | フィールド | 型 | 必須 | デフォルト | 説明 |
 |---|---|---|---|---|
-| `text` | `string` | 必須 | - | 読み上げるテキスト（空白のみ不可） |
+| `msg_id` | `string` | 必須 | - | リプレイ防止用の一意なID（16〜128文字、UUIDv4 推奨） |
+| `ts` | `integer` | 必須 | - | 送信時刻（UNIX 秒・サーバー時刻から ±5 分以内） |
+| `text` | `string` | 必須 | - | 読み上げるテキスト（空白のみ不可・最大 4,000 文字） |
 | `model` | `string` | 任意 | 管理画面の設定値（初期値: `irodori-tts-v5-mf`） | TTS バックエンドに渡すモデル名 |
 | `voice` | `string` | 任意 | 管理画面の設定値（初期値: `none`） | TTS バックエンドに渡す Voice 指定 |
 | `auto_play` | `boolean` | 任意 | `true` | 生成後に自動でPC再生するか（管理画面側の自動再生がOFFの場合は再生されません） |
 
-**リクエスト例（最小）:**
-```json
-{
-  "text": "こんにちは、読み上げテストです。"
-}
-```
-
-**リクエスト例（全項目指定）:**
-```json
-{
-  "text": "ビルドが完了しました。",
-  "model": "irodori-tts-v5-mf",
-  "voice": "none",
-  "auto_play": true
-}
-```
-
 #### レスポンス JSON（`202 Accepted`）
+中継経路へ本文やモデル指定が漏れないよう、最小限のメタデータのみを返します：
 ```json
 {
   "job_id": "20261223T123045.123456-a1b2c3d4",
-  "status": "queued",
-  "job": {
-    "id": "20261223T123045.123456-a1b2c3d4",
-    "text": "こんにちは、読み上げテストです。",
-    "model": "irodori-tts-v5-mf",
-    "voice": "none",
-    "auto_play": true,
-    "status": "queued",
-    "duration_ms": 0,
-    "created_at": "2026-12-23T12:30:45.123456Z"
-  }
+  "status": "queued"
 }
 ```
 
 #### エラーレスポンス
-- `400 Bad Request`: JSON不正、`text` が空、または 4,000 文字超過
+- `400 Bad Request`: 平文リクエスト、JSON/エンベロープ不正、未知・失効済み鍵、復号失敗、タイムスタンプ範囲外、`text` 空または 4,000 文字超過
 - `401 Unauthorized`: APIキー未指定、不正、または失効済み
+- `409 Conflict`: 既に使用済みの `msg_id`（リプレイ検知）
+- `429 Too Many Requests`: アプリ内レート制限超過
 - `503 Service Unavailable`: 合成キュー満杯（しばらく待って再試行）
 - `500 Internal Server Error`: サーバー内部エラー
 
@@ -164,7 +162,8 @@ go build -o tts-adapter.exe ./cmd/tts-adapter
 ---
 
 ### `GET /api/v1/jobs/{id}`
-指定した `job_id` の生成・再生ステータスを取得します（**自身のAPIキーで作成したジョブのみ参照可能**）。
+指定した `job_id` の生成・再生ステータスを取得します（**自身のAPIキーで作成したジョブのみ参照可能**）。  
+E2E 秘匿性を維持するため、`text`・`model`・`voice`・`audio_path` などの平文情報は返さず、ステータスと時刻・再生時間のみを返します。
 
 #### `status` の値
 | 値 | 意味 |
@@ -189,14 +188,20 @@ go build -o tts-adapter.exe ./cmd/tts-adapter
 
 ---
 
-### 送信例（curl）
+### 送信例（Node.js 暗号化ヘルパー + curl）
 
-```powershell
-curl.exe -X POST http://127.0.0.1:8090/api/v1/speak `
-  -H "Authorization: Bearer <発行したAPIキー>" `
-  -H "Content-Type: application/json" `
-  -d '{"text":"こんにちは、読み上げテストです。"}'
+依存ゼロの暗号化ヘルパー [`scripts/e2ee-encrypt.mjs`](scripts/e2ee-encrypt.mjs)（または管理画面の「APIキー・E2E暗号化」タブからコピーできるスクリプト）を使って暗号化し、送信します：
+
+```bash
+echo '{"text":"こんにちは、E2E暗号化テストです。"}' | \
+  node scripts/e2ee-encrypt.mjs --kid <管理画面のkid> --pub <管理画面の公開鍵> | \
+  curl -X POST http://127.0.0.1:8090/api/v1/speak \
+    -H "X-API-Key: <発行したAPIキー>" \
+    -H "Content-Type: application/json" \
+    --data-binary @-
 ```
+
+※ Muse などの AI エージェントから連携する場合は、**APIキーをプロンプトやスクリプトへ平文で書かず、コネクターのシークレットストレージ（`X-API-Key` 自動付与）へ格納し、スクリプト側には公開鍵と `kid` のみを持たせる運用**を推奨します。
 
 ---
 
@@ -276,15 +281,17 @@ cloudflared service install
 
 ### 開通確認
 
-```powershell
+```bash
 # 疎通確認（認証不要・カスタムルールで全パス制限している場合は X-API-Key を付与）
-curl.exe https://tts.example.com/api/v1/health
+curl https://tts.example.com/api/v1/health
 
-# 音声生成＆自動再生テスト
-curl.exe -X POST https://tts.example.com/api/v1/speak `
-  -H "X-API-Key: <発行したAPIキー>" `
-  -H "Content-Type: application/json" `
-  -d '{"text":"Cloudflare Tunnel 経由のテストです。"}'
+# E2E 暗号化＋音声生成＆自動再生テスト
+echo '{"text":"Cloudflare Tunnel 経由の E2E 暗号化テストです。"}' | \
+  node scripts/e2ee-encrypt.mjs --kid <管理画面のkid> --pub <管理画面の公開鍵> | \
+  curl -X POST https://tts.example.com/api/v1/speak \
+    -H "X-API-Key: <発行したAPIキー>" \
+    -H "Content-Type: application/json" \
+    --data-binary @-
 ```
 
 ---
@@ -297,17 +304,18 @@ curl.exe -X POST https://tts.example.com/api/v1/speak `
 - デフォルトは `127.0.0.1` 待ち受けです。LAN内の別端末から直接アクセスしたい場合のみ `--public-addr 0.0.0.0:8090` を明示指定してください（その場合、LAN内は平文HTTP通信になります）。
 
 ### 2. 通信経路とペイロードの扱い
-- `POST /api/v1/speak` のテキスト（`text`）は JSON 平文で送信されます。インターネット経由で利用する場合は、**必ず HTTPS 終端（Cloudflare Tunnel 等のリバースプロキシ）または VPN 経由** で接続してください。
-- Cloudflare Tunnel のようなプロキシ型サービスを利用する場合、仕組み上エッジサーバーで一時的に TLS が終端（復号）されます。プロキシ事業者を信頼境界から外したい場合は、Tailscale / WireGuard などのエンドツーエンド暗号化 VPN の利用を検討してください。
+- `POST /api/v1/speak` は **E2E 暗号化（X25519 + HKDF-SHA256 + AES-256-GCM）が必須** のため、Cloudflare Tunnel やリレー等のプロキシで TLS が一時終端されても、本文（`text`・`model`・`voice`）は中継事業者から復号できません。またレスポンス側にも復号後の本文は返しません。
+- ただし、認証ヘッダ（`X-API-Key`）や送信時刻・暗号文サイズ・`job_id`・ステータス等のメタデータは保護のため **HTTPS 終端（Cloudflare Tunnel 等）または VPN 経由** での接続を前提としてください。
 
-### 3. ローカル保存データと機密情報の取り扱い
-- 受信したテキストは `data/app.db`（SQLite）、生成された音声は `data/audio/` 配下に **暗号化されず平文で保存** されます。また、自動再生ON時はスピーカーから音声として出力されます。
+### 3. ローカル保存データと秘密鍵・機密情報の取り扱い
+- E2E 復号用の秘密鍵は Windows DPAPI（現在ユーザー限定）で保護して `data/app.db` に保存されます（別ユーザーや別 PC へ `app.db` をコピーしても復号できません）。
+- 一方、復号後のテキストは `data/app.db`（SQLite）、生成された音声は `data/audio/` 配下に **平文で保存** されます。また、自動再生ON時はスピーカーから音声として出力されます。
 - **パスワード、APIキー、個人情報などの機密情報は送信しないでください。**
 - 物理盗難や共有PCでの閲覧リスクを抑えるため、OS標準のディスク暗号化（BitLocker等）の有効化と、管理画面からの履歴保持件数（`max_history`）の適切な設定を推奨します。
 
 ### 4. APIキー管理とDoS対策
 - 発行した APIキー（`ttsa_...`）は発行時の1回のみ表示され、DBには SHA-256 ハッシュのみ保存されます。漏洩した疑いがある場合は、管理画面から速やかに **失効（Revoke）** してください。
-- 本アプリ側でもリクエストサイズ上限（1MB）・文字数上限（4,000文字）・キュー上限を設けていますが、外部公開時は Cloudflare WAF 等で **レート制限（Rate Limiting）** やヘッダ検証を併用すると、TTS バックエンドへの負荷攻撃をより確実に防げます。
+- 本アプリ側でもリクエストサイズ上限（64 KiB）・文字数上限（4,000文字）・アプリ内レート制限・リプレイ防止・キュー上限を設けており、復号前に API キーを検証します。外部公開時は Cloudflare WAF 等で **レート制限（Rate Limiting）** やヘッダ検証を併用すると、より確実に負荷攻撃を防げます。
 
 ---
 

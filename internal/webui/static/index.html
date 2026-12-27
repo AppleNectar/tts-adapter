@@ -52,7 +52,7 @@
   <nav class="tabs">
     <button class="tab active" data-tab="history">履歴・再生</button>
     <button class="tab" data-tab="embedded">内蔵エンジン・ボイス</button>
-    <button class="tab" data-tab="keys">APIキー管理</button>
+    <button class="tab" data-tab="keys">APIキー・E2E暗号化</button>
     <button class="tab" data-tab="settings">設定・接続</button>
   </nav>
 
@@ -209,13 +209,79 @@
       </div>
     </section>
 
-    <!-- タブ3: APIキー管理 -->
+    <!-- タブ3: APIキー・E2E暗号化 -->
     <section id="tab-keys" class="tab-panel">
       <div class="card">
+        <div class="card-header-row">
+          <div class="card-title-group">
+            <h2>E2E 暗号化鍵管理（X25519 + HKDF-SHA256 + AES-256-GCM）</h2>
+            <span class="badge badge-ok">必須・平文禁止</span>
+          </div>
+        </div>
+        <p class="muted">
+          外部受信 API（<code>POST /api/v1/speak</code>）は E2E 暗号化が必須です（平文リクエストは拒否されます）。
+          秘密鍵はこの PC の Windows DPAPI で保護され外部へ出力されません。クライアント側（Muse 等）には下の<strong>公開鍵と <code>kid</code> のみ</strong>を設定してください。
+        </p>
+
+        <div id="e2ee-no-active-warn" class="job-error hidden">
+          有効（active）な E2E 暗号化鍵がありません。下の「鍵をローテーション（新規発行）」から新しい鍵を作成してください。
+        </div>
+
+        <div id="e2ee-active-box" class="alert-box hidden">
+          <div class="alert-title">現在の公開鍵（active）</div>
+          <div class="e2ee-field-list">
+            <div>
+              <div class="muted">鍵 ID (<code>kid</code>)</div>
+              <div class="code-copy-row">
+                <code id="e2ee-active-kid"></code>
+                <button type="button" id="btn-copy-e2ee-kid" class="btn btn-secondary btn-sm">コピー</button>
+              </div>
+            </div>
+            <div>
+              <div class="muted">公開鍵 (<code>public_key</code> / Raw 32B base64url)</div>
+              <div class="code-copy-row">
+                <code id="e2ee-active-pub"></code>
+                <button type="button" id="btn-copy-e2ee-pub" class="btn btn-primary btn-sm">コピー</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="job-actions" style="margin-top: 10px;">
+            <button type="button" id="btn-copy-e2ee-json" class="btn btn-secondary btn-sm">設定JSONをコピー</button>
+            <button type="button" id="btn-copy-e2ee-script" class="btn btn-secondary btn-sm">Node.js 暗号化スクリプトをコピー</button>
+          </div>
+
+          <details class="helper-details">
+            <summary>Muse 連携用 Node.js 暗号化ヘルパー（外部依存ゼロ・stdin → stdout）を表示</summary>
+            <p class="muted" style="margin: 8px 0;">
+              <strong>重要:</strong> APIキーはこのスクリプトに書かず、Muse カスタムコネクターのシークレット（<code>X-API-Key</code>）へ登録してください。
+              平文テキストはコマンドライン引数ではなく標準入力（stdin）で渡します。
+            </p>
+            <pre id="e2ee-node-script" class="log-viewer"></pre>
+          </details>
+        </div>
+
+        <h3 class="section-subtitle">鍵のローテーション</h3>
+        <p class="muted">
+          新しい鍵を発行すると、これまでの現行鍵は自動で「復号のみ（移行猶予）」へ移ります。クライアント側の公開鍵を更新し終えたら旧鍵を「失効」してください。
+        </p>
+        <form id="rotate-e2ee-form" class="inline-form">
+          <input type="text" id="new-e2ee-label" placeholder="鍵のラベル (例: 2026年12月ローテーション)" />
+          <button type="submit" class="btn btn-primary">鍵をローテーション（新規発行）</button>
+        </form>
+
+        <h3 class="section-subtitle">E2E 鍵一覧</h3>
+        <div id="e2ee-keys-list" class="keys-list"></div>
+      </div>
+
+      <div class="card">
         <h2>新しいAPIキーを発行</h2>
-        <p class="muted">外部からのテキスト送信（<code>POST /api/v1/speak</code>）には、ここで発行したAPIキーが必須です。</p>
+        <p class="muted">
+          外部からのテキスト送信（<code>POST /api/v1/speak</code>）には、APIキー認証（<code>X-API-Key</code> または <code>Authorization: Bearer</code>）と E2E 暗号化の両方が必須です。
+          Muse 連携時は APIキーをプロンプトやスクリプトに平文で置かず、<strong>Muse カスタムコネクターのシークレット</strong>に登録してください。
+        </p>
         <form id="create-key-form" class="inline-form">
-          <input type="text" id="new-key-name" placeholder="用途名 (例: OBS通知, CIスクリプト)" required />
+          <input type="text" id="new-key-name" placeholder="用途名 (例: Museカスタムコネクター, CIスクリプト)" required />
           <button type="submit" class="btn btn-primary">APIキー発行</button>
         </form>
 
@@ -226,7 +292,7 @@
             <button id="btn-copy-key" class="btn btn-primary btn-sm">コピー</button>
           </div>
           <div class="sample-curl">
-            <div class="muted">送信例 (curl):</div>
+            <div class="muted">E2E 暗号化送信テスト例（Node.js ヘルパー＋curl / Muse では APIキーをコネクターに格納してください）:</div>
             <pre id="created-key-curl"></pre>
           </div>
         </div>

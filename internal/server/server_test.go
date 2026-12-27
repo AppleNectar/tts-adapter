@@ -5,14 +5,18 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"tts-adapter/internal/e2ee"
 	"tts-adapter/internal/embedded"
 	"tts-adapter/internal/events"
 	"tts-adapter/internal/irodori"
@@ -57,6 +61,19 @@ func adminRequest(t *testing.T, method, url string, body io.Reader) *http.Respon
 		t.Fatalf("do admin request %s %s: %v", method, url, err)
 	}
 	return resp
+}
+
+func mustEncryptSpeak(t *testing.T, kid, pubKey string, payload e2ee.SpeakPayload) []byte {
+	t.Helper()
+	env, err := e2ee.Encrypt(kid, pubKey, payload)
+	if err != nil {
+		t.Fatalf("e2ee.Encrypt: %v", err)
+	}
+	b, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	return b
 }
 
 func TestEndToEndAndSecurity(t *testing.T) {
@@ -136,7 +153,6 @@ func TestEndToEndAndSecurity(t *testing.T) {
 	}
 
 	// 4. Admin API CSRF & DNS Rebinding protection
-	// 4a. Missing X-Requested-With on POST must be rejected (403)
 	csrfResp, err := http.Post(admSrv.URL+"/admin/api/keys", "application/json", bytes.NewBufferString(`{"name":"csrf"}`))
 	if err != nil {
 		t.Fatalf("csrf post: %v", err)
@@ -146,7 +162,6 @@ func TestEndToEndAndSecurity(t *testing.T) {
 		t.Fatalf("expected 403 for POST without X-Requested-With, got %d", csrfResp.StatusCode)
 	}
 
-	// 4b. Cross-site Sec-Fetch-Site must be rejected (403)
 	sfsReq, _ := http.NewRequest(http.MethodPost, admSrv.URL+"/admin/api/keys", bytes.NewBufferString(`{"name":"csrf"}`))
 	sfsReq.Header.Set(adminRequestedWithHeader, adminRequestedWithValue)
 	sfsReq.Header.Set("Sec-Fetch-Site", "cross-site")
@@ -159,7 +174,6 @@ func TestEndToEndAndSecurity(t *testing.T) {
 		t.Fatalf("expected 403 for cross-site Sec-Fetch-Site, got %d", sfsResp.StatusCode)
 	}
 
-	// 4c. Cross-site GET to /admin/api/* must be rejected (403)
 	sfsGetReq, _ := http.NewRequest(http.MethodGet, admSrv.URL+"/admin/api/keys", nil)
 	sfsGetReq.Header.Set("Sec-Fetch-Site", "cross-site")
 	sfsGetResp, err := http.DefaultClient.Do(sfsGetReq)
@@ -171,7 +185,6 @@ func TestEndToEndAndSecurity(t *testing.T) {
 		t.Fatalf("expected 403 for cross-site GET to /admin/api/*, got %d", sfsGetResp.StatusCode)
 	}
 
-	// 4d. DNS Rebinding (evil Host header) and strict port validation
 	rebindReq, _ := http.NewRequest(http.MethodGet, admSrv.URL+"/admin/api/keys", nil)
 	rebindReq.Host = "evil.example:8091"
 	rebindResp, err := http.DefaultClient.Do(rebindReq)
@@ -191,7 +204,6 @@ func TestEndToEndAndSecurity(t *testing.T) {
 		t.Fatalf("expected matching local host:port to be allowed")
 	}
 
-	// 4e. Invalid scheme for irodori_base_url must be rejected (400)
 	badURLResp := adminRequest(t, http.MethodGet, admSrv.URL+"/admin/api/irodori/health?base_url=file:///etc/passwd", nil)
 	badURLResp.Body.Close()
 	if badURLResp.StatusCode != http.StatusBadRequest {
@@ -208,7 +220,7 @@ func TestEndToEndAndSecurity(t *testing.T) {
 		t.Fatalf("expected 401 without API key, got %d", resp.StatusCode)
 	}
 
-	// 6. Issue two API keys via Admin API
+	// 6. Issue two API keys via Admin API & fetch initial active E2EE key
 	resp = adminRequest(t, http.MethodPost, admSrv.URL+"/admin/api/keys", bytes.NewBufferString(`{"name":"client-a"}`))
 	var keyA store.CreatedAPIKey
 	if err := json.NewDecoder(resp.Body).Decode(&keyA); err != nil {
@@ -224,7 +236,36 @@ func TestEndToEndAndSecurity(t *testing.T) {
 	_ = json.NewDecoder(resp.Body).Decode(&keyB)
 	resp.Body.Close()
 
-	// 7. Check irodori health via Admin API
+	e2eeResp := adminRequest(t, http.MethodGet, admSrv.URL+"/admin/api/e2ee/keys", nil)
+	e2eeRaw, _ := io.ReadAll(e2eeResp.Body)
+	e2eeResp.Body.Close()
+	if e2eeResp.StatusCode != http.StatusOK || strings.Contains(string(e2eeRaw), "private_key") {
+		t.Fatalf("unexpected e2ee keys response: status=%d body=%s", e2eeResp.StatusCode, string(e2eeRaw))
+	}
+	var e2eeList struct {
+		ProtocolVersion int             `json:"protocol_version"`
+		Alg             string          `json:"alg"`
+		Items           []store.E2EEKey `json:"items"`
+	}
+	if err := json.Unmarshal(e2eeRaw, &e2eeList); err != nil || len(e2eeList.Items) != 1 || e2eeList.Items[0].Status != store.E2EEKeyStatusActive {
+		t.Fatalf("expected 1 active e2ee key, got %+v (err=%v)", e2eeList, err)
+	}
+	key1 := e2eeList.Items[0]
+
+	// 7. Plaintext request with valid API key MUST be rejected (400)
+	plainReq, _ := http.NewRequest(http.MethodPost, pubSrv.URL+"/api/v1/speak", bytes.NewBufferString(`{"text":"plaintext must fail"}`))
+	plainReq.Header.Set("X-API-Key", keyA.PlainKey)
+	plainReq.Header.Set("Content-Type", "application/json")
+	plainResp, err := http.DefaultClient.Do(plainReq)
+	if err != nil {
+		t.Fatalf("plaintext speak: %v", err)
+	}
+	plainResp.Body.Close()
+	if plainResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for plaintext speak request, got %d", plainResp.StatusCode)
+	}
+
+	// 8. Check irodori health via Admin API
 	resp = adminRequest(t, http.MethodGet, admSrv.URL+"/admin/api/irodori/health", nil)
 	var health irodori.HealthResult
 	_ = json.NewDecoder(resp.Body).Decode(&health)
@@ -233,9 +274,12 @@ func TestEndToEndAndSecurity(t *testing.T) {
 		t.Fatalf("unexpected health result: %+v", health)
 	}
 
-	// 8. Overlong text must be rejected (400)
-	longText := strings.Repeat("あ", pipeline.MaxTextRunes+1)
-	longBody, _ := json.Marshal(map[string]string{"text": longText})
+	// 9. Overlong text inside E2EE envelope must be rejected (400)
+	longBody := mustEncryptSpeak(t, key1.KeyID, key1.PublicKey, e2ee.SpeakPayload{
+		MsgID: "msg-overlong-000000000001",
+		TS:    time.Now().Unix(),
+		Text:  strings.Repeat("あ", pipeline.MaxTextRunes+1),
+	})
 	longReq, _ := http.NewRequest(http.MethodPost, pubSrv.URL+"/api/v1/speak", bytes.NewReader(longBody))
 	longReq.Header.Set("Authorization", "Bearer "+keyA.PlainKey)
 	longResp, err := http.DefaultClient.Do(longReq)
@@ -247,24 +291,66 @@ func TestEndToEndAndSecurity(t *testing.T) {
 		t.Fatalf("expected 400 for overlong text, got %d", longResp.StatusCode)
 	}
 
-	// 9. Send valid text with Bearer API key A
-	req, _ := http.NewRequest(http.MethodPost, pubSrv.URL+"/api/v1/speak", bytes.NewBufferString(`{"text":"テスト音声です"}`))
+	// 10. Expired timestamp inside E2EE envelope must be rejected (400)
+	staleBody := mustEncryptSpeak(t, key1.KeyID, key1.PublicKey, e2ee.SpeakPayload{
+		MsgID: "msg-stale-000000000000001",
+		TS:    time.Now().Add(-10 * time.Minute).Unix(),
+		Text:  "stale message",
+	})
+	staleReq, _ := http.NewRequest(http.MethodPost, pubSrv.URL+"/api/v1/speak", bytes.NewReader(staleBody))
+	staleReq.Header.Set("X-API-Key", keyA.PlainKey)
+	staleResp, err := http.DefaultClient.Do(staleReq)
+	if err != nil {
+		t.Fatalf("stale speak: %v", err)
+	}
+	staleResp.Body.Close()
+	if staleResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for expired timestamp, got %d", staleResp.StatusCode)
+	}
+
+	// 11. Send valid E2EE encrypted message with Bearer API key A
+	secretText := "テスト音声です_秘密の本文"
+	validEnvBytes := mustEncryptSpeak(t, key1.KeyID, key1.PublicKey, e2ee.SpeakPayload{
+		MsgID: "msg-valid-000000000000001",
+		TS:    time.Now().Unix(),
+		Text:  secretText,
+	})
+	req, _ := http.NewRequest(http.MethodPost, pubSrv.URL+"/api/v1/speak", bytes.NewReader(validEnvBytes))
 	req.Header.Set("Authorization", "Bearer "+keyA.PlainKey)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("speak request: %v", err)
 	}
+	speakRaw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("expected 202 Accepted, got %d", resp.StatusCode)
+		t.Fatalf("expected 202 Accepted, got %d: %s", resp.StatusCode, string(speakRaw))
+	}
+	// Response MUST NOT echo decrypted plaintext
+	if strings.Contains(string(speakRaw), secretText) || strings.Contains(string(speakRaw), `"text"`) {
+		t.Fatalf("speak response must not leak decrypted text: %s", string(speakRaw))
 	}
 	var speakResp struct {
-		JobID string `json:"job_id"`
+		JobID  string `json:"job_id"`
+		Status string `json:"status"`
 	}
-	_ = json.NewDecoder(resp.Body).Decode(&speakResp)
-	resp.Body.Close()
+	_ = json.Unmarshal(speakRaw, &speakResp)
 
-	// 10. Poll job with key A until synthesized ("ready") and verify no audio_path leaked
+	// 11b. Replaying the exact same envelope MUST be rejected (409 Conflict)
+	replayReq, _ := http.NewRequest(http.MethodPost, pubSrv.URL+"/api/v1/speak", bytes.NewReader(validEnvBytes))
+	replayReq.Header.Set("X-API-Key", keyA.PlainKey)
+	replayReq.Header.Set("Content-Type", "application/json")
+	replayResp, err := http.DefaultClient.Do(replayReq)
+	if err != nil {
+		t.Fatalf("replay speak: %v", err)
+	}
+	replayResp.Body.Close()
+	if replayResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for replayed envelope, got %d", replayResp.StatusCode)
+	}
+
+	// 12. Poll job with key A until synthesized ("ready") and verify no plaintext/audio_path leaked
 	deadline := time.Now().Add(5 * time.Second)
 	var job publicJobView
 	var rawJobBody []byte
@@ -289,11 +375,87 @@ func TestEndToEndAndSecurity(t *testing.T) {
 	if job.DurationMs <= 0 {
 		t.Fatalf("expected positive duration_ms, got %d", job.DurationMs)
 	}
-	if strings.Contains(string(rawJobBody), "audio_path") {
-		t.Fatalf("public job response must not leak audio_path: %s", string(rawJobBody))
+	for _, forbidden := range []string{"audio_path", secretText, `"text"`, `"model"`, `"voice"`} {
+		if strings.Contains(string(rawJobBody), forbidden) {
+			t.Fatalf("public job response must not leak %s: %s", forbidden, string(rawJobBody))
+		}
 	}
 
-	// 11. IDOR check: key B must NOT be able to read key A's job (404)
+	// 13. Key rotation grace period (decrypt_only) & revocation
+	rotResp := adminRequest(t, http.MethodPost, admSrv.URL+"/admin/api/e2ee/keys/rotate", bytes.NewBufferString(`{"label":"rotated-v2"}`))
+	var key2 store.E2EEKey
+	if err := json.NewDecoder(rotResp.Body).Decode(&key2); err != nil {
+		t.Fatalf("decode rotated key: %v", err)
+	}
+	rotResp.Body.Close()
+	if rotResp.StatusCode != http.StatusCreated || key2.KeyID == key1.KeyID {
+		t.Fatalf("unexpected rotate response: status=%d key=%+v", rotResp.StatusCode, key2)
+	}
+
+	// Old key (now decrypt_only) still works during migration window
+	oldKeyBody := mustEncryptSpeak(t, key1.KeyID, key1.PublicKey, e2ee.SpeakPayload{
+		MsgID: "msg-old-key-grace-0000001",
+		TS:    time.Now().Unix(),
+		Text:  "旧鍵移行猶予テスト",
+	})
+	oldKeyReq, _ := http.NewRequest(http.MethodPost, pubSrv.URL+"/api/v1/speak", bytes.NewReader(oldKeyBody))
+	oldKeyReq.Header.Set("X-API-Key", keyA.PlainKey)
+	oldKeyResp, err := http.DefaultClient.Do(oldKeyReq)
+	if err != nil {
+		t.Fatalf("old key speak: %v", err)
+	}
+	oldKeyResp.Body.Close()
+	if oldKeyResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 for decrypt_only old key, got %d", oldKeyResp.StatusCode)
+	}
+
+	// New key works
+	newKeyBody := mustEncryptSpeak(t, key2.KeyID, key2.PublicKey, e2ee.SpeakPayload{
+		MsgID: "msg-new-key-0000000000001",
+		TS:    time.Now().Unix(),
+		Text:  "新鍵テスト",
+	})
+	newKeyReq, _ := http.NewRequest(http.MethodPost, pubSrv.URL+"/api/v1/speak", bytes.NewReader(newKeyBody))
+	newKeyReq.Header.Set("X-API-Key", keyA.PlainKey)
+	newKeyResp, err := http.DefaultClient.Do(newKeyReq)
+	if err != nil {
+		t.Fatalf("new key speak: %v", err)
+	}
+	newKeyResp.Body.Close()
+	if newKeyResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 for new active key, got %d", newKeyResp.StatusCode)
+	}
+
+	// Revoke old key -> must reject immediately, then allow deletion
+	revE2EEResp := adminRequest(t, http.MethodPost, admSrv.URL+"/admin/api/e2ee/keys/"+key1.KeyID+"/revoke", nil)
+	revE2EEResp.Body.Close()
+	if revE2EEResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on e2ee revoke, got %d", revE2EEResp.StatusCode)
+	}
+
+	revokedKeyBody := mustEncryptSpeak(t, key1.KeyID, key1.PublicKey, e2ee.SpeakPayload{
+		MsgID: "msg-revoked-key-000000001",
+		TS:    time.Now().Unix(),
+		Text:  "失効鍵テスト",
+	})
+	revokedKeyReq, _ := http.NewRequest(http.MethodPost, pubSrv.URL+"/api/v1/speak", bytes.NewReader(revokedKeyBody))
+	revokedKeyReq.Header.Set("X-API-Key", keyA.PlainKey)
+	revokedKeyResp, err := http.DefaultClient.Do(revokedKeyReq)
+	if err != nil {
+		t.Fatalf("revoked e2ee key speak: %v", err)
+	}
+	revokedKeyResp.Body.Close()
+	if revokedKeyResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for revoked e2ee key, got %d", revokedKeyResp.StatusCode)
+	}
+
+	delE2EEResp := adminRequest(t, http.MethodDelete, admSrv.URL+"/admin/api/e2ee/keys/"+key1.KeyID, nil)
+	delE2EEResp.Body.Close()
+	if delE2EEResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on deleting revoked e2ee key, got %d", delE2EEResp.StatusCode)
+	}
+
+	// 14. IDOR check: key B must NOT be able to read key A's job (404)
 	idorReq, _ := http.NewRequest(http.MethodGet, pubSrv.URL+"/api/v1/jobs/"+speakResp.JobID, nil)
 	idorReq.Header.Set("X-API-Key", keyB.PlainKey)
 	idorResp, err := http.DefaultClient.Do(idorReq)
@@ -305,14 +467,14 @@ func TestEndToEndAndSecurity(t *testing.T) {
 		t.Fatalf("expected 404 for cross-key job access, got %d", idorResp.StatusCode)
 	}
 
-	// 12. Retrying a non-failed (ready) job must be rejected (400)
+	// 15. Retrying a non-failed (ready) job must be rejected (400)
 	retryResp := adminRequest(t, http.MethodPost, admSrv.URL+"/admin/api/history/"+speakResp.JobID+"/retry", nil)
 	retryResp.Body.Close()
 	if retryResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 when retrying ready job, got %d", retryResp.StatusCode)
 	}
 
-	// 13. Fetch generated WAV via Admin API
+	// 16. Fetch generated WAV via Admin API
 	audioResp := adminRequest(t, http.MethodGet, admSrv.URL+"/admin/api/history/"+speakResp.JobID+"/audio", nil)
 	gotAudio, _ := io.ReadAll(audioResp.Body)
 	audioResp.Body.Close()
@@ -320,14 +482,14 @@ func TestEndToEndAndSecurity(t *testing.T) {
 		t.Fatalf("audio mismatch: status=%d len=%d", audioResp.StatusCode, len(gotAudio))
 	}
 
-	// 14. Revoke key A and verify subsequent requests fail with 401
+	// 17. Revoke API key A and verify subsequent requests fail with 401
 	revResp := adminRequest(t, http.MethodPost, admSrv.URL+"/admin/api/keys/"+keyA.ID+"/revoke", nil)
 	revResp.Body.Close()
 	if revResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on revoke, got %d", revResp.StatusCode)
 	}
 
-	req2, _ := http.NewRequest(http.MethodPost, pubSrv.URL+"/api/v1/speak", bytes.NewBufferString(`{"text":"should fail"}`))
+	req2, _ := http.NewRequest(http.MethodPost, pubSrv.URL+"/api/v1/speak", bytes.NewReader(newKeyBody))
 	req2.Header.Set("Authorization", "Bearer "+keyA.PlainKey)
 	resp2, err := http.DefaultClient.Do(req2)
 	if err != nil {
@@ -338,7 +500,7 @@ func TestEndToEndAndSecurity(t *testing.T) {
 		t.Fatalf("expected 401 for revoked key, got %d", resp2.StatusCode)
 	}
 
-	// 15. Embedded Admin API status & validation checks
+	// 18. Embedded Admin API status & validation checks
 	embResp := adminRequest(t, http.MethodGet, admSrv.URL+"/admin/api/embedded/status", nil)
 	var embStatus embedded.Status
 	if err := json.NewDecoder(embResp.Body).Decode(&embStatus); err != nil {
@@ -349,7 +511,6 @@ func TestEndToEndAndSecurity(t *testing.T) {
 		t.Fatalf("unexpected embedded status: %+v", embStatus)
 	}
 
-	// Starting embedded server with an undownloaded or invalid/flag-like model must return 400
 	for _, badModel := range []string{"irodori-tts-v5-mf", "--api-key-file=foo.gguf", "C:\\Windows\\evil.gguf", "fast-24k"} {
 		body, _ := json.Marshal(map[string]string{"model": badModel})
 		startResp := adminRequest(t, http.MethodPost, admSrv.URL+"/admin/api/embedded/start", bytes.NewReader(body))
@@ -359,14 +520,13 @@ func TestEndToEndAndSecurity(t *testing.T) {
 		}
 	}
 
-	// Invalid voice name must be rejected
 	badVoiceResp := adminRequest(t, http.MethodPost, admSrv.URL+"/admin/api/embedded/voices/generate", bytes.NewBufferString(`{"name":"../evil"}`))
 	badVoiceResp.Body.Close()
 	if badVoiceResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid voice name, got %d", badVoiceResp.StatusCode)
 	}
 
-	// 16. Import .voice.gguf via multipart upload and set as default voice
+	// 19. Import .voice.gguf via multipart upload and set as default voice
 	var mpBuf bytes.Buffer
 	mpWriter := multipart.NewWriter(&mpBuf)
 	_ = mpWriter.WriteField("name", "imported_v1")
@@ -394,4 +554,74 @@ func TestEndToEndAndSecurity(t *testing.T) {
 	if err != nil || updatedCfg.DefaultVoice != "imported_v1" {
 		t.Fatalf("expected default_voice=imported_v1 after import, got %+v (err=%v)", updatedCfg, err)
 	}
+}
+
+func TestPublicRateLimiter(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	broker := events.NewBroker()
+	srvs := New("127.0.0.1:0", "127.0.0.1:0", st, irodori.NewClient(), nil, nil, broker)
+	srvs.pubLimiter = newTokenBucket(0.1, 2)
+
+	pubSrv := httptest.NewServer(srvs.publicHandler())
+	defer pubSrv.Close()
+
+	for i := 0; i < 2; i++ {
+		resp, err := http.Post(pubSrv.URL+"/api/v1/speak", "application/json", bytes.NewBufferString(`{}`))
+		if err != nil {
+			t.Fatalf("req %d: %v", i, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected 401 before rate limit, got %d", resp.StatusCode)
+		}
+	}
+
+	resp, err := http.Post(pubSrv.URL+"/api/v1/speak", "application/json", bytes.NewBufferString(`{}`))
+	if err != nil {
+		t.Fatalf("req 3: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after burst exhausted, got %d", resp.StatusCode)
+	}
+}
+
+// TestNodeJSEncryptInterop verifies live Node.js -> Go decryption interoperability when node is available.
+func TestNodeJSEncryptInterop(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed on PATH; skipping live Node.js interop test")
+	}
+
+	kp, err := e2ee.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair: %v", err)
+	}
+
+	scriptPath := filepath.Join("..", "..", "scripts", "e2ee-encrypt.mjs")
+	cmd := exec.Command(nodeBin, scriptPath, "--kid", kp.KeyID, "--pub", kp.PublicKey)
+	cmd.Stdin = strings.NewReader(`{"text":"Node.jsからのE2E相互運用テスト","model":"irodori-tts-v5-mf","voice":"myvoice","auto_play":false}`)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node script failed: %v\noutput: %s", err, string(out))
+	}
+
+	var env e2ee.Envelope
+	if err := json.Unmarshal(out, &env); err != nil {
+		t.Fatalf("unmarshal node output: %v (raw=%s)", err, string(out))
+	}
+
+	payload, err := e2ee.Decrypt(env, kp.PrivateKey, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("Go failed to decrypt Node.js envelope: %v", err)
+	}
+	if payload.Text != "Node.jsからのE2E相互運用テスト" || payload.Voice != "myvoice" || payload.AutoPlay == nil || *payload.AutoPlay {
+		t.Fatalf("decrypted payload mismatch: %+v", payload)
+	}
+	fmt.Printf("Node.js -> Go E2EE interop verified (kid=%s)\n", kp.KeyID)
 }

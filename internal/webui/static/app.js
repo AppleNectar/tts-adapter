@@ -4,6 +4,7 @@
     player: null,
     settings: null,
     embedded: null,
+    e2eeKeys: [],
     logs: [],
     jobs: [],
   };
@@ -84,7 +85,10 @@
       document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
       $(`tab-${btn.dataset.tab}`).classList.add("active");
-      if (btn.dataset.tab === "keys") loadKeys();
+      if (btn.dataset.tab === "keys") {
+        loadE2EEKeys();
+        loadKeys();
+      }
       if (btn.dataset.tab === "settings") loadSettings();
       if (btn.dataset.tab === "embedded") {
         loadEmbeddedStatus();
@@ -807,6 +811,223 @@
     renderEmbeddedLogs();
   });
 
+  // --- E2EE Keys ---
+  function getActiveE2EEKey() {
+    return (state.e2eeKeys || []).find((k) => k.status === "active") || null;
+  }
+
+  function buildNodeEncryptHelper(kid, pubKey) {
+    return `#!/usr/bin/env node
+// Zero-dependency E2EE encryptor for tts-adapter (Node.js 20+ / v24 tested)
+// Reads plaintext JSON (or raw UTF-8 text) from stdin and prints v1 E2EE envelope JSON to stdout.
+// Do NOT put API keys here; attach X-API-Key via Muse Custom Connector secret storage.
+// KID and PUBLIC_KEY are intentionally pinned (no env override) to prevent silent recipient key substitution.
+import crypto from "node:crypto";
+
+const KID = ${JSON.stringify(kid)};
+const PUBLIC_KEY = ${JSON.stringify(pubKey)};
+const ALG = "X25519-HKDF-SHA256-AES-256-GCM";
+
+const chunks = [];
+for await (const c of process.stdin) chunks.push(c);
+const rawIn = Buffer.concat(chunks).toString("utf8").trim();
+if (!rawIn) {
+  console.error("stdin is empty");
+  process.exit(1);
+}
+
+let body;
+try {
+  const parsed = JSON.parse(rawIn);
+  body = (parsed && typeof parsed === "object" && !Array.isArray(parsed)) ? parsed : { text: rawIn };
+} catch {
+  body = { text: rawIn };
+}
+if (typeof body.text !== "string" || body.text.trim() === "") {
+  console.error("payload 'text' must be a non-empty string");
+  process.exit(1);
+}
+if (!body.msg_id) body.msg_id = crypto.randomUUID();
+if (!body.ts) body.ts = Math.floor(Date.now() / 1000);
+
+const serverPub = crypto.createPublicKey({
+  key: { kty: "OKP", crv: "X25519", x: PUBLIC_KEY },
+  format: "jwk",
+});
+const { publicKey: ephemPub, privateKey: ephemPriv } = crypto.generateKeyPairSync("x25519");
+const epk = ephemPub.export({ format: "jwk" }).x;
+const shared = crypto.diffieHellman({ privateKey: ephemPriv, publicKey: serverPub });
+const salt = crypto.randomBytes(32);
+const nonce = crypto.randomBytes(12);
+const aesKey = Buffer.from(crypto.hkdfSync("sha256", shared, salt, Buffer.from("tts-adapter:e2ee:v1:" + KID), 32));
+
+const saltB64 = salt.toString("base64url");
+const nonceB64 = nonce.toString("base64url");
+const aad = Buffer.from(
+  ["tts-adapter:speak:v1", "1", ALG, KID, epk, saltB64, nonceB64].join("\\n"),
+  "utf8"
+);
+
+const cipher = crypto.createCipheriv("aes-256-gcm", aesKey, nonce);
+cipher.setAAD(aad);
+const ct = Buffer.concat([cipher.update(JSON.stringify(body), "utf8"), cipher.final(), cipher.getAuthTag()]);
+
+process.stdout.write(JSON.stringify({
+  v: 1,
+  alg: ALG,
+  kid: KID,
+  epk,
+  salt: saltB64,
+  nonce: nonceB64,
+  ciphertext: ct.toString("base64url"),
+}) + "\\n");
+`;
+  }
+
+  async function copyText(val, okMsg) {
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      showToast(okMsg);
+    } catch {
+      showToast("コピーに失敗しました（手動で選択してください）");
+    }
+  }
+
+  async function loadE2EEKeys() {
+    try {
+      const data = await api("/admin/api/e2ee/keys");
+      state.e2eeKeys = data.items || [];
+      renderE2EEKeys();
+    } catch {}
+  }
+
+  function renderE2EEKeys() {
+    const items = state.e2eeKeys || [];
+    const active = getActiveE2EEKey();
+    const activeBox = $("e2ee-active-box");
+    const noActiveWarn = $("e2ee-no-active-warn");
+
+    if (active) {
+      activeBox.classList.remove("hidden");
+      noActiveWarn.classList.add("hidden");
+      $("e2ee-active-kid").textContent = active.kid;
+      $("e2ee-active-pub").textContent = active.public_key;
+      $("e2ee-node-script").textContent = buildNodeEncryptHelper(active.kid, active.public_key);
+    } else {
+      activeBox.classList.add("hidden");
+      noActiveWarn.classList.remove("hidden");
+    }
+
+    const root = $("e2ee-keys-list");
+    if (!items.length) {
+      root.innerHTML = `<div class="muted">E2E 鍵はまだありません。上のフォームから発行してください。</div>`;
+      return;
+    }
+
+    const statusBadgeMap = {
+      active: `<span class="badge badge-ok">現行 (active)</span>`,
+      decrypt_only: `<span class="badge badge-warn">復号のみ (移行猶予)</span>`,
+      revoked: `<span class="badge badge-err">失効済</span>`,
+    };
+
+    root.innerHTML = items.map((k) => {
+      const badge = statusBadgeMap[k.status] || `<span class="badge badge-muted">${escapeHtml(k.status)}</span>`;
+      const isRevoked = k.status === "revoked";
+      return `
+        <div class="key-row">
+          <div>
+            <div>
+              <strong>${escapeHtml(k.label || k.kid)}</strong>
+              <code>${escapeHtml(k.kid)}</code>
+              ${badge}
+            </div>
+            <div class="muted">
+              公開鍵: <code>${escapeHtml(k.public_key)}</code><br />
+              作成: ${escapeHtml(fmtTime(k.created_at))} /
+              最終利用: ${escapeHtml(fmtTime(k.last_used_at))}
+              ${k.revoked_at ? ` / 失効: ${escapeHtml(fmtTime(k.revoked_at))}` : ""}
+            </div>
+          </div>
+          <div class="job-actions">
+            ${!isRevoked ? `<button class="btn btn-secondary btn-sm" data-eact="copy-pub" data-pub="${escapeHtml(k.public_key)}">公開鍵コピー</button>` : ""}
+            ${!isRevoked ? `<button class="btn btn-danger-outline btn-sm" data-eact="revoke" data-kid="${escapeHtml(k.kid)}" data-status="${escapeHtml(k.status)}">失効</button>` : ""}
+            ${isRevoked ? `<button class="btn btn-danger-outline btn-sm" data-eact="delete" data-kid="${escapeHtml(k.kid)}">削除</button>` : ""}
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  $("btn-copy-e2ee-kid").addEventListener("click", () => {
+    const active = getActiveE2EEKey();
+    if (active) copyText(active.kid, "鍵ID (kid) をコピーしました");
+  });
+
+  $("btn-copy-e2ee-pub").addEventListener("click", () => {
+    const active = getActiveE2EEKey();
+    if (active) copyText(active.public_key, "公開鍵をコピーしました");
+  });
+
+  $("btn-copy-e2ee-json").addEventListener("click", () => {
+    const active = getActiveE2EEKey();
+    if (!active) return;
+    const cfg = JSON.stringify({
+      v: 1,
+      alg: "X25519-HKDF-SHA256-AES-256-GCM",
+      kid: active.kid,
+      public_key: active.public_key,
+    }, null, 2);
+    copyText(cfg, "E2E 設定JSONをコピーしました");
+  });
+
+  $("btn-copy-e2ee-script").addEventListener("click", () => {
+    const active = getActiveE2EEKey();
+    if (!active) return;
+    copyText(buildNodeEncryptHelper(active.kid, active.public_key), "Node.js 暗号化スクリプトをコピーしました");
+  });
+
+  $("rotate-e2ee-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const labelInput = $("new-e2ee-label");
+    try {
+      const created = await api("/admin/api/e2ee/keys/rotate", {
+        method: "POST",
+        body: JSON.stringify({ label: labelInput.value.trim() }),
+      });
+      labelInput.value = "";
+      await loadE2EEKeys();
+      showToast(`新しい E2E 鍵 (${created.kid}) を発行しました`);
+    } catch (err) {
+      showToast(`ローテーション失敗: ${err.message}`);
+    }
+  });
+
+  $("e2ee-keys-list").addEventListener("click", async (e) => {
+    const btn = e.target.closest("button[data-eact]");
+    if (!btn) return;
+    const { eact, kid, pub, status } = btn.dataset;
+    try {
+      if (eact === "copy-pub") {
+        await copyText(pub, "公開鍵をコピーしました");
+      } else if (eact === "revoke") {
+        const warnMsg = status === "active"
+          ? `現行鍵 '${kid}' を失効しますか？秘密鍵は消去され、新しい鍵を発行するまで外部リクエストを受信できなくなります。`
+          : `旧鍵 '${kid}' を失効しますか？秘密鍵は消去され、この鍵での復号はできなくなります。`;
+        if (!confirm(warnMsg)) return;
+        await api(`/admin/api/e2ee/keys/${encodeURIComponent(kid)}/revoke`, { method: "POST" });
+        showToast(`鍵 '${kid}' を失効させました`);
+        await loadE2EEKeys();
+      } else if (eact === "delete") {
+        await api(`/admin/api/e2ee/keys/${encodeURIComponent(kid)}`, { method: "DELETE" });
+        showToast(`失効済み鍵 '${kid}' を削除しました`);
+        await loadE2EEKeys();
+      }
+    } catch (err) {
+      showToast(`エラー: ${err.message}`);
+    }
+  });
+
   // --- API Keys ---
   async function loadKeys() {
     const data = await api("/admin/api/keys");
@@ -856,11 +1077,16 @@
       const displayHost = addr.startsWith("0.0.0.0:") || addr.startsWith("[::]:")
         ? `127.0.0.1:${addr.split(":").pop()}`
         : addr;
+      const active = getActiveE2EEKey();
+      const kidVal = active ? active.kid : "<kid>";
+      const pubVal = active ? active.public_key : "<public_key>";
       $("created-key-curl").textContent =
-`curl -X POST http://${displayHost}/api/v1/speak \\
-  -H "Authorization: Bearer ${created.plain_key}" \\
-  -H "Content-Type: application/json" \\
-  -d '{"text":"こんにちは、テストです。"}'`;
+`echo '{"text":"こんにちは、テストです。"}' | \\
+  node scripts/e2ee-encrypt.mjs --kid ${kidVal} --pub ${pubVal} | \\
+  curl -X POST http://${displayHost}/api/v1/speak \\
+    -H "X-API-Key: ${created.plain_key}" \\
+    -H "Content-Type: application/json" \\
+    --data-binary @-`;
       $("created-key-box").classList.remove("hidden");
       loadKeys();
     } catch (err) {
@@ -1023,7 +1249,7 @@
 
   // --- Boot ---
   async function init() {
-    await Promise.all([loadInfo(), loadSettings(), loadHistory(), loadEmbeddedStatus(), loadEmbeddedLogs()]);
+    await Promise.all([loadInfo(), loadSettings(), loadHistory(), loadEmbeddedStatus(), loadEmbeddedLogs(), loadE2EEKeys()]);
     renderPlayer(await api("/admin/api/player"));
     checkIrodoriHealth();
     connectSSE();

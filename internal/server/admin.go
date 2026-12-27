@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"tts-adapter/internal/e2ee"
 	"tts-adapter/internal/embedded"
 	"tts-adapter/internal/irodori"
 	"tts-adapter/internal/pipeline"
@@ -50,6 +52,12 @@ func (s *Servers) adminHandler() http.Handler {
 	mux.HandleFunc("POST /admin/api/keys", s.handleAdminCreateKey)
 	mux.HandleFunc("POST /admin/api/keys/{id}/revoke", s.handleAdminRevokeKey)
 	mux.HandleFunc("DELETE /admin/api/keys/{id}", s.handleAdminDeleteKey)
+
+	// E2EE Encryption Keys
+	mux.HandleFunc("GET /admin/api/e2ee/keys", s.handleAdminListE2EEKeys)
+	mux.HandleFunc("POST /admin/api/e2ee/keys/rotate", s.handleAdminRotateE2EEKey)
+	mux.HandleFunc("POST /admin/api/e2ee/keys/{kid}/revoke", s.handleAdminRevokeE2EEKey)
+	mux.HandleFunc("DELETE /admin/api/e2ee/keys/{kid}", s.handleAdminDeleteE2EEKey)
 
 	// Settings & irodori health
 	mux.HandleFunc("GET /admin/api/settings", s.handleAdminGetSettings)
@@ -270,9 +278,16 @@ func (s *Servers) handleAdminDeleteJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }
 
+type adminSpeakRequestBody struct {
+	Text     string `json:"text"`
+	Model    string `json:"model"`
+	Voice    string `json:"voice"`
+	AutoPlay *bool  `json:"auto_play"`
+}
+
 func (s *Servers) handleAdminTestSpeak(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	var body speakRequestBody
+	var body adminSpeakRequestBody
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
 		return
@@ -412,6 +427,65 @@ func (s *Servers) handleAdminDeleteKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
+}
+
+func (s *Servers) handleAdminListE2EEKeys(w http.ResponseWriter, _ *http.Request) {
+	keys, err := s.store.ListE2EEKeys()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"protocol_version": e2ee.ProtocolVersion,
+		"alg":              e2ee.Algorithm,
+		"items":            keys,
+	})
+}
+
+func (s *Servers) handleAdminRotateE2EEKey(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+	var body struct {
+		Label string `json:"label"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	created, err := s.store.RotateE2EEKey(body.Label)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (s *Servers) handleAdminRevokeE2EEKey(w http.ResponseWriter, r *http.Request) {
+	kid := r.PathValue("kid")
+	if err := s.store.RevokeE2EEKey(kid); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "encryption key not found or already revoked"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"revoked": kid})
+}
+
+func (s *Servers) handleAdminDeleteE2EEKey(w http.ResponseWriter, r *http.Request) {
+	kid := r.PathValue("kid")
+	if err := s.store.DeleteE2EEKey(kid); err != nil {
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "encryption key not found"})
+		case errors.Is(err, store.ErrE2EEKeyNotRevoked):
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"deleted": kid})
 }
 
 func (s *Servers) handleAdminGetSettings(w http.ResponseWriter, _ *http.Request) {

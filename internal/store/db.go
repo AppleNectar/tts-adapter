@@ -52,6 +52,10 @@ func Open(dataDir string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if _, err := s.EnsureInitialE2EEKey(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -127,6 +131,26 @@ CREATE TABLE IF NOT EXISTS settings (
 	key   TEXT PRIMARY KEY,
 	value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS e2ee_keys (
+	kid          TEXT PRIMARY KEY,
+	label        TEXT NOT NULL DEFAULT '',
+	public_key   TEXT NOT NULL,
+	private_key  TEXT NOT NULL,
+	status       TEXT NOT NULL,
+	created_at   TEXT NOT NULL,
+	last_used_at TEXT,
+	revoked_at   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_e2ee_keys_status ON e2ee_keys(status);
+
+CREATE TABLE IF NOT EXISTS e2ee_nonces (
+	msg_id     TEXT PRIMARY KEY,
+	expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_e2ee_nonces_expires_at ON e2ee_nonces(expires_at);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("migrate schema: %w", err)
